@@ -1,0 +1,14 @@
+[package]
+name = "plainroute"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+pingora = { version = "0.9.0", features = ["proxy"] }
+url = "2.5"
+
+# zlib-ng's CMake build otherwise uses the debug C runtime while the other
+# native dependencies use the regular C runtime on Windows MSVC.
+[profile.dev.package.libz-ng-sys]
+opt-level = 1
