@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::Duration;
 
 use url::Url;
 
@@ -7,6 +8,9 @@ use url::Url;
 pub struct Config {
     pub listen: SocketAddr,
     pub routes: Vec<Route>,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -22,6 +26,10 @@ impl Config {
         let mut listen = None;
         let mut routes = Vec::new();
         let mut seen = HashSet::new();
+        let mut seen_timeouts = HashSet::new();
+        let mut connect_timeout = Duration::from_secs(5);
+        let mut read_timeout = Duration::from_secs(30);
+        let mut write_timeout = Duration::from_secs(30);
 
         for (index, raw_line) in input.lines().enumerate() {
             let line_number = index + 1;
@@ -40,6 +48,24 @@ impl Config {
                         format!("line {line_number}: listen must be an IP address and port")
                     })?;
                     listen = Some(address);
+                }
+                ["timeout", kind, value] => {
+                    let timeout = match *kind {
+                        "connect" => &mut connect_timeout,
+                        "read" => &mut read_timeout,
+                        "write" => &mut write_timeout,
+                        _ => {
+                            return Err(format!(
+                                "line {line_number}: timeout must be connect, read, or write"
+                            ));
+                        }
+                    };
+                    let duration = parse_duration(value)
+                        .map_err(|message| format!("line {line_number}: {message}"))?;
+                    if !seen_timeouts.insert(*kind) {
+                        return Err(format!("line {line_number}: duplicate {kind} timeout"));
+                    }
+                    *timeout = duration;
                 }
                 ["route", host, path_prefix, "->", upstream] => {
                     validate_host(host)
@@ -62,7 +88,7 @@ impl Config {
                 }
                 _ => {
                     return Err(format!(
-                        "line {line_number}: expected listen or route directive"
+                        "line {line_number}: expected listen, timeout, or route directive"
                     ));
                 }
             }
@@ -72,7 +98,13 @@ impl Config {
         if routes.is_empty() {
             return Err("at least one route is required".to_owned());
         }
-        Ok(Self { listen, routes })
+        Ok(Self {
+            listen,
+            routes,
+            connect_timeout,
+            read_timeout,
+            write_timeout,
+        })
     }
 
     pub fn find_route(&self, host: &str, path: &str) -> Option<usize> {
@@ -87,6 +119,26 @@ impl Config {
             .max_by_key(|(_, route)| (route.host != "*", route.path_prefix.len()))
             .map(|(index, _)| index)
     }
+}
+
+fn parse_duration(value: &str) -> Result<Duration, &'static str> {
+    let invalid = "timeout must be a positive duration such as 500ms or 5s";
+    let (amount, millis) = if let Some(amount) = value.strip_suffix("ms") {
+        (amount, true)
+    } else if let Some(amount) = value.strip_suffix('s') {
+        (amount, false)
+    } else {
+        return Err(invalid);
+    };
+    let amount = amount.parse::<u64>().map_err(|_| invalid)?;
+    if amount == 0 {
+        return Err(invalid);
+    }
+    Ok(if millis {
+        Duration::from_millis(amount)
+    } else {
+        Duration::from_secs(amount)
+    })
 }
 
 fn validate_host(host: &str) -> Result<(), &'static str> {
@@ -172,5 +224,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "line 3: duplicate route");
+    }
+
+    #[test]
+    fn parses_timeouts_and_rejects_invalid_values() {
+        let base = "listen 127.0.0.1:8080\nroute * / -> http://127.0.0.1:3000\n";
+        let defaults = Config::parse(base).unwrap();
+        assert_eq!(defaults.connect_timeout, Duration::from_secs(5));
+        assert_eq!(defaults.read_timeout, Duration::from_secs(30));
+        assert_eq!(defaults.write_timeout, Duration::from_secs(30));
+
+        let custom = Config::parse(&format!(
+            "{base}timeout connect 250ms\ntimeout read 2s\ntimeout write 3s\n"
+        ))
+        .unwrap();
+        assert_eq!(custom.connect_timeout, Duration::from_millis(250));
+        assert_eq!(custom.read_timeout, Duration::from_secs(2));
+        assert_eq!(custom.write_timeout, Duration::from_secs(3));
+
+        let invalid = Config::parse(&format!("{base}timeout read 0s\n")).unwrap_err();
+        assert!(invalid.contains("line 3: timeout must be a positive duration"));
+        let duplicate =
+            Config::parse(&format!("{base}timeout read 1s\ntimeout read 2s\n")).unwrap_err();
+        assert_eq!(duplicate, "line 4: duplicate read timeout");
+        let unknown = Config::parse(&format!("{base}timeout idle 1s\n")).unwrap_err();
+        assert_eq!(unknown, "line 3: timeout must be connect, read, or write");
     }
 }
