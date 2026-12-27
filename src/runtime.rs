@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pingora::apps::ServerApp;
+use pingora::listeners::tls::Acceptor;
 use pingora::protocols::l4::listener::Listener;
 use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
@@ -68,7 +69,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
                 break None;
             }
             change = changes.next(&current) => change,
-            _ = accept_clients(&listener.socket, &proxy, &shutdown_rx, &mut clients) => unreachable!(),
+            _ = accept_clients(&listener.socket, &current, &proxy, &shutdown_rx, &mut clients) => unreachable!(),
         };
         match change {
             Change::Stop(request) => break Some(request),
@@ -127,10 +128,15 @@ async fn drain(mut clients: JoinSet<()>, limit: Duration) {
 
 async fn accept_clients(
     listener: &Listener,
+    config: &Config,
     proxy: &Arc<HttpProxy<Plainroute>>,
     shutdown: &watch::Receiver<bool>,
     clients: &mut JoinSet<()>,
 ) {
+    let tls = config
+        .tls
+        .as_ref()
+        .map(|settings| Arc::new(Acceptor::from_server_config(Arc::clone(settings))));
     loop {
         tokio::select! {
             result = clients.join_next(), if !clients.is_empty() => {
@@ -143,7 +149,21 @@ async fn accept_clients(
                     if let Err(e) = stream.set_nodelay() {
                         eprintln!("TCP_NODELAY failed: {e}");
                     }
-                    clients.spawn(Service::handle_event(Box::new(stream), Arc::clone(proxy), shutdown.clone()));
+                    let tls = tls.clone();
+                    let proxy = Arc::clone(proxy);
+                    let mut shutdown = shutdown.clone();
+                    clients.spawn(async move {
+                        let stream: pingora::protocols::Stream = match tls {
+                            Some(acceptor) => {
+                                let Some(tls) = crate::tls::accept(&acceptor, stream, &mut shutdown).await else {
+                                    return;
+                                };
+                                tls
+                            }
+                            None => Box::new(stream),
+                        };
+                        Service::handle_event(stream, proxy, shutdown).await;
+                    });
                 }
                 Err(e) => {
                     eprintln!("accept failed: {e}");
@@ -240,7 +260,13 @@ impl Changes {
             }
             self.pending = None;
             self.observed = input;
-            match prepare(self.observed.clone(), Arc::clone(current)).await {
+            match prepare(
+                self.observed.clone(),
+                self.path.clone(),
+                Arc::clone(current),
+            )
+            .await
+            {
                 Ok((config, replacement)) => {
                     return Change::Reload {
                         config,
@@ -261,12 +287,12 @@ impl Changes {
 
 async fn prepare(
     input: String,
+    path: PathBuf,
     current: Arc<Config>,
 ) -> Result<(Arc<Config>, Option<BoundListener>), String> {
     let listen = current.listen;
-    // Address resolution in the parser can block. Keep serving the old snapshot.
-    let parse =
-        tokio::task::spawn_blocking(move || Config::parse_with_previous(&input, Some(&current)));
+    // DNS and certificate file reads can block. Keep serving the old snapshot.
+    let parse = tokio::task::spawn_blocking(move || Config::load(&input, &path, Some(&current)));
     let config = timeout(Duration::from_secs(15), parse)
         .await
         .map_err(|_| "configuration validation timed out")?

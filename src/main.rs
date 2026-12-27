@@ -2,6 +2,7 @@ mod config;
 mod control;
 mod pool;
 mod runtime;
+mod tls;
 
 use std::env;
 use std::fs;
@@ -24,6 +25,7 @@ struct Plainroute {
 
 struct RequestContext {
     config: Arc<Config>,
+    https: bool,
     upstream: Option<Arc<Upstream>>,
     started: Instant,
 }
@@ -43,6 +45,7 @@ impl ProxyHttp for Plainroute {
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
             config: Arc::clone(&self.config.borrow()),
+            https: false,
             upstream: None,
             started: Instant::now(),
         }
@@ -61,6 +64,16 @@ impl ProxyHttp for Plainroute {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        // A keep-alive connection may predate a listener configuration change.
+        ctx.https = session
+            .as_downstream()
+            .digest()
+            .is_some_and(|d| d.ssl_digest.is_some());
+        if ctx.config.tls.is_some() && !ctx.https {
+            session.as_downstream_mut().set_keepalive(None);
+            session.respond_error(400).await?;
+            return Ok(true);
+        }
         let host = session
             .req_header()
             .headers
@@ -110,7 +123,10 @@ impl ProxyHttp for Plainroute {
         {
             upstream_request.insert_header("X-Forwarded-For", client_ip)?;
         }
-        upstream_request.insert_header("X-Forwarded-Proto", "http")?;
+        upstream_request.insert_header(
+            "X-Forwarded-Proto",
+            if ctx.https { "https" } else { "http" },
+        )?;
         Ok(())
     }
 
@@ -213,7 +229,7 @@ fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?
         .join(path.file_name().ok_or("expected a configuration file")?);
     if command == "check" {
-        let config = Config::parse(&read_config(&path)?)?;
+        let config = Config::load(&read_config(&path)?, &path, None)?;
         println!("configuration OK: {} route(s)", config.routes.len());
         return Ok(());
     }
@@ -225,7 +241,7 @@ fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("cannot start runtime: {e}"))?;
     let result = if command == "run" {
         let input = read_config(&path)?;
-        let config = Config::parse(&input)?;
+        let config = Config::load(&input, &path, None)?;
         runtime.block_on(runtime::serve(path, input, config))
     } else {
         runtime.block_on(control::send(&path, &command))

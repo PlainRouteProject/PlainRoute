@@ -9,6 +9,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod tls;
+
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 
 struct Proxy {
@@ -25,10 +27,15 @@ impl Proxy {
     }
 
     fn with_routes(routes: &str) -> Self {
+        Self::with_files(routes, |_| {})
+    }
+
+    fn with_files(routes: &str, setup: impl FnOnce(&std::path::Path)) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let directory =
             std::env::temp_dir().join(format!("plainroute-test-{}-{id}", std::process::id()));
         fs::create_dir(&directory).unwrap();
+        setup(&directory);
         let config = directory.join("plainroute.conf");
         fs::write(&config, format!("listen 127.0.0.1:0\n{routes}")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_plainroute"))
@@ -127,7 +134,13 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        for name in ["plainroute.conf", "stdout.log", "stderr.log"] {
+        for name in [
+            "plainroute.conf",
+            "stdout.log",
+            "stderr.log",
+            "cert.pem",
+            "key.pem",
+        ] {
             let _ = fs::remove_file(self.directory.join(name));
         }
         let _ = fs::remove_dir(&self.directory);
@@ -181,8 +194,9 @@ fn connect(port: u16) -> BufReader<TcpStream> {
     BufReader::new(stream)
 }
 
-fn send(reader: &mut BufReader<TcpStream>, request: &str) -> Message {
+fn send<S: Read + Write>(reader: &mut BufReader<S>, request: &str) -> Message {
     reader.get_mut().write_all(request.as_bytes()).unwrap();
+    reader.get_mut().flush().unwrap();
     read_message(reader)
 }
 
@@ -227,7 +241,12 @@ impl TestServer {
                     (code, "")
                 } else {
                     assert_eq!(req.headers["x-forwarded-host"], "example.test");
-                    (200, label)
+                    if req.first_line.starts_with("GET /scheme ") {
+                        assert_eq!(req.headers["x-forwarded-for"], "127.0.0.1");
+                        (200, req.headers["x-forwarded-proto"].as_str())
+                    } else {
+                        (200, label)
+                    }
                 };
                 let response = format!(
                     "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -271,7 +290,7 @@ fn pool_config(a: &TestServer, b: &TestServer, health: &str) -> String {
     )
 }
 
-fn get(client: &mut BufReader<TcpStream>, path: &str) -> Message {
+fn get<S: Read + Write>(client: &mut BufReader<S>, path: &str) -> Message {
     send(
         client,
         &format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n\r\n"),
@@ -360,6 +379,8 @@ fn reload_preserves_pool_health_rotation_and_checks_new_servers() {
     assert_eq!(get(&mut client, "/").body, b"a");
     proxy.wait_for_health(c.port, "unhealthy", 1);
     assert_eq!(get(&mut client, "/").body, b"a");
+    // Let the test servers finish any in-flight probes before Proxy::drop kills the child.
+    drop((a, b, c));
 }
 
 #[test]
@@ -537,6 +558,8 @@ fn checks_remove_failed_servers_and_restore_them_without_client_traffic() {
     a.health.store(200, Ordering::Relaxed);
     proxy.wait_for_health(a.port, "healthy", 2);
     assert_eq!(get(&mut connect(proxy.port), "/").body, b"a");
+    // Finish pending probes before killing the proxy, which resets their sockets on Windows.
+    drop((a, b));
 }
 
 #[test]
@@ -559,6 +582,7 @@ fn stalled_probe_times_out_and_only_affects_its_own_server() {
     proxy.wait_for_health(b.port, "healthy", 2);
     assert_eq!(get(&mut client, "/").body, b"a");
     assert_eq!(get(&mut client, "/").body, b"b");
+    drop((a, b));
 }
 
 #[test]

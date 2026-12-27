@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use crate::pool::{HealthCheck, Pool, Upstream};
 #[derive(Debug)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub tls: Option<Arc<rustls::ServerConfig>>,
     pub auto_reload: bool,
     pub shutdown_timeout: Duration,
     pub routes: Vec<Route>,
@@ -28,12 +30,14 @@ pub struct Route {
 }
 
 impl Config {
-    pub fn parse(input: &str) -> Result<Self, String> {
-        Self::parse_with_previous(input, None)
+    #[cfg(test)]
+    fn parse(input: &str) -> Result<Self, String> {
+        Self::load(input, Path::new("plainroute.conf"), None)
     }
 
-    pub fn parse_with_previous(input: &str, previous: Option<&Self>) -> Result<Self, String> {
+    pub fn load(input: &str, path: &Path, previous: Option<&Self>) -> Result<Self, String> {
         let mut listen = None;
+        let mut tls_files = None;
         let mut auto_reload = None;
         let mut shutdown_timeout = Duration::from_secs(30);
         let mut pools = HashMap::new();
@@ -51,6 +55,17 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["tls", cert, key] => {
+                    if tls_files.is_some() {
+                        return Err(format!("line {line_number}: duplicate tls directive"));
+                    }
+                    tls_files = Some((line_number, *cert, *key));
+                }
+                ["tls", ..] => {
+                    return Err(format!(
+                        "line {line_number}: expected tls <certificate.pem> <key.pem>"
+                    ));
+                }
                 ["reload", mode] => {
                     if auto_reload.is_some() {
                         return Err(format!("line {line_number}: duplicate reload directive"));
@@ -118,7 +133,7 @@ impl Config {
                 }
                 _ => {
                     return Err(format!(
-                        "line {line_number}: expected listen, reload, timeout, pool, or route directive"
+                        "line {line_number}: expected listen, tls, reload, timeout, pool, or route directive"
                     ));
                 }
             }
@@ -145,8 +160,18 @@ impl Config {
                 pool,
             });
         }
+        let tls = if let Some((line, cert, key)) = tls_files {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            Some(
+                crate::tls::load(&dir.join(cert), &dir.join(key))
+                    .map_err(|error| format!("line {line}: TLS {error}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             listen,
+            tls,
             auto_reload: auto_reload.unwrap_or(false),
             shutdown_timeout,
             routes,

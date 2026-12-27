@@ -1,6 +1,6 @@
 # Plainroute
 
-Plainroute is an early Rust HTTP reverse proxy with a small, readable configuration format.
+Plainroute is a Rust HTTP and HTTPS reverse proxy with a small, readable configuration format.
 
 ```text
 listen 127.0.0.1:8080
@@ -16,7 +16,39 @@ The most specific host and then the longest matching path win. A path `/api` mat
 
 The timeout directives are optional and accept positive values in milliseconds (`500ms`) or seconds (`5s`). Defaults are 5 seconds for upstream connection and 30 seconds each for upstream reads and writes. Upstream connection failures return 502; upstream timeouts return 504 when a response has not already started. Each completed request writes an access line with method, host, path, status, upstream, duration, and error type.
 
-Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` to the direct client IP, original `Host`, and `http`, respectively. The current listener is HTTP only.
+Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection.
+
+## HTTPS
+
+Add one `tls` line to serve HTTPS on the configured address. Plainroute terminates TLS and forwards requests to HTTP backends. Omit the line to serve plain HTTP.
+
+```text
+listen 127.0.0.1:8443
+tls certs/fullchain.pem certs/privkey.pem
+
+route example.test / -> http://127.0.0.1:3000
+```
+
+The first file contains the PEM server certificate followed by any intermediate certificates. The second contains its matching unencrypted PEM private key. Use absolute paths or paths relative to the configuration file. Paths are whitespace-separated and cannot contain spaces or `#`. Keep private keys out of version control and restrict access to the account running Plainroute.
+
+For a local test with [plainroute.https.conf](plainroute.https.conf), start an HTTP backend on port 3000. In a fresh checkout with OpenSSL available, create a temporary self-signed certificate for `example.test` and start the proxy.
+
+```sh
+mkdir certs
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=example.test" -addext "subjectAltName=DNS:example.test" -keyout certs/privkey.pem -out certs/fullchain.pem
+plainroute check plainroute.https.conf
+plainroute run plainroute.https.conf
+```
+
+From another terminal, trust just that test certificate for this request.
+
+```sh
+curl --cacert certs/fullchain.pem --resolve example.test:8443:127.0.0.1 https://example.test:8443/
+```
+
+To rotate a certificate, replace both files, run `plainroute check plainroute.https.conf`, then `plainroute reload plainroute.https.conf`. Automatic reload watches the configuration file only. Manual reload rereads both PEM files even when their paths are unchanged. Invalid PEM or a mismatched key leaves the running configuration active. Clients still verify hostname, validity dates and trust.
+
+New connections use the new certificate. Existing TLS connections finish on their established sessions. When switching from HTTP to HTTPS, Plainroute rejects subsequent requests on old plaintext connections. TLS handshakes have a 10-second limit. This version supports HTTP/1.1 over TLS 1.2 or 1.3 with one certificate chain per listener.
 
 ## Load balancing and health checks
 
@@ -104,4 +136,4 @@ The Docker `run` command uses `plainroute.docker.conf`, publishes port 8080 on t
 
 For a quick local test, start a backend on port 3000 and send a request with `Host: example.test` to port 8080. The supplied configuration uses the loopback interface, so it is not exposed on other network interfaces.
 
-This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads. TLS and static-file serving are future work.
+This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads. Automatic certificate issuance and static-file serving are future work.
