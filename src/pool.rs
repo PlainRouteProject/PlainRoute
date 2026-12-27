@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, RwLock,
@@ -5,11 +6,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use async_trait::async_trait;
 use pingora::connectors::http::v1::Connector;
 use pingora::prelude::{HttpPeer, RequestHeader, Result};
-use pingora::server::ShutdownWatch;
-use pingora::services::background::BackgroundService;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
@@ -19,7 +17,7 @@ pub struct Upstream {
     pub host: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct HealthCheck {
     pub path: String,
     pub every: Duration,
@@ -47,6 +45,33 @@ impl Pool {
             ready: RwLock::new(ready),
             next: AtomicUsize::new(0),
         }
+    }
+
+    // Called while constructing a candidate, before routes refer to it.
+    pub fn reuse(mut self, previous: Option<&Arc<Self>>) -> Arc<Self> {
+        if let Some(old) = previous
+            && self.health == old.health
+        {
+            if self.servers == old.servers {
+                return Arc::clone(old);
+            }
+            if self.health.is_some() {
+                let ready = old.ready.read().unwrap_or_else(|e| e.into_inner());
+                let retained = self
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, server)| {
+                        ready
+                            .iter()
+                            .any(|&j| old.servers[j] == *server)
+                            .then_some(i)
+                    })
+                    .collect();
+                self.ready = RwLock::new(retained);
+            }
+        }
+        Arc::new(self)
     }
 
     pub fn select(&self) -> Option<Arc<Upstream>> {
@@ -91,28 +116,33 @@ impl HealthCheck {
     }
 }
 
-pub struct HealthChecks(Vec<(String, Arc<Pool>)>);
-
-impl HealthChecks {
-    pub fn new<'a>(pools: impl Iterator<Item = (&'a String, &'a Arc<Pool>)>) -> Option<Self> {
-        let checked: Vec<_> = pools
-            .filter(|(_, pool)| pool.health.is_some())
-            .map(|(name, pool)| (name.clone(), Arc::clone(pool)))
-            .collect();
-        (!checked.is_empty()).then_some(Self(checked))
-    }
+// Keep the tasks of unchanged pools alive, including sleeping or pending checks.
+// Dropping a JoinSet cancels every probe belonging to a replaced or removed pool.
+pub struct HealthChecks {
+    connector: Arc<Connector>,
+    tasks: HashMap<String, (Arc<Pool>, JoinSet<()>)>,
 }
 
-#[async_trait]
-impl BackgroundService for HealthChecks {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
-        let connector = Arc::new(Connector::new(None));
-        let mut checks = JoinSet::new();
-        for (name, pool) in &self.0 {
+impl HealthChecks {
+    pub fn new() -> Self {
+        Self {
+            connector: Arc::new(Connector::new(None)),
+            tasks: HashMap::new(),
+        }
+    }
+
+    pub fn update(&mut self, pools: &HashMap<String, Arc<Pool>>) {
+        self.tasks
+            .retain(|name, (pool, _)| pools.get(name).is_some_and(|new| Arc::ptr_eq(pool, new)));
+        for (name, pool) in pools {
+            if pool.health.is_none() || self.tasks.contains_key(name) {
+                continue;
+            }
+            let mut checks = JoinSet::new();
             for index in 0..pool.servers.len() {
                 let pool = Arc::clone(pool);
                 let name = name.clone();
-                let connector = Arc::clone(&connector);
+                let connector = Arc::clone(&self.connector);
                 checks.spawn(async move {
                     let Some(check) = &pool.health else { return };
                     let server = &pool.servers[index];
@@ -132,8 +162,7 @@ impl BackgroundService for HealthChecks {
                     }
                 });
             }
+            self.tasks.insert(name.clone(), (Arc::clone(pool), checks));
         }
-        // Dropping the set cancels pending probes and timers together.
-        let _ = shutdown.changed().await;
     }
 }

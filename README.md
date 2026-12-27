@@ -24,6 +24,8 @@ Use a named pool to share requests across servers. This example is ready to run 
 
 ```text
 listen 127.0.0.1:8080
+reload auto
+timeout shutdown 30s
 
 pool app {
     server http://127.0.0.1:3000
@@ -44,6 +46,34 @@ With no healthy server, including before the first success, a matching route ret
 
 Run two local HTTP services with a working `/health` endpoint on ports 3000 and 3001. Validate the file with `cargo run --locked -- check plainroute.pool.conf` and start the proxy with `cargo run --locked -- run plainroute.pool.conf`. In another terminal, repeat `curl.exe -H "Host: example.test" http://127.0.0.1:8080/` and watch the `upstream` field in the access log.
 
+## Reload and graceful shutdown
+
+Start with `plainroute run`. The default file is `plainroute.conf`. From another terminal, run `plainroute check` to validate edits and `plainroute reload` to apply them. Run `plainroute stop` to start draining requests. With a custom file, use the same path for each command.
+
+```powershell
+plainroute check plainroute.pool.conf
+plainroute run plainroute.pool.conf
+
+# From another terminal in the same directory
+plainroute reload plainroute.pool.conf
+plainroute stop plainroute.pool.conf
+```
+
+Both settings are optional.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `reload auto` | `reload manual` | Watch the file and apply changes after two identical reads 250 ms apart. |
+| `timeout shutdown 30s` | `30s` | Limit the time for active requests to finish. Accepts positive `ms` and `s` durations. |
+
+Manual reload works in both modes. To enable automatic reload on a running instance, add `reload auto` and run `plainroute reload` once. To turn it off, save `reload manual` or remove the line. Save complete configurations in one operation where possible.
+
+Plainroute validates the whole file, resolves upstream names and binds any new listen address before switching. If any step fails, the running configuration stays active and the file on disk stays as edited. Fix the file or retry a transient failure with `reload`. The `check` command validates configuration without reserving the port. Errors and reload events appear on stderr.
+
+Each request keeps its original route and timeouts until completion. The next request on a keep-alive connection uses the new configuration. Unchanged pools keep their probe tasks and round-robin position. When membership changes, servers with the same host, resolved address and health settings in the same named pool keep their health state. New checked servers wait for their first successful probe.
+
+The `stop` command acknowledges the start of shutdown. Plainroute stops accepting connections, closes idle connections and exits when active requests finish or the shutdown timeout expires. Ctrl+C and Unix SIGTERM also start graceful shutdown. The local control channel uses a Windows named pipe or Unix domain socket. No management port is needed. Use the same user and configuration path for control commands, even when the file is temporarily missing or invalid.
+
 ## Development
 
 With a local Rust toolchain, CMake, and the Visual Studio C++ Build Tools on Windows, use Cargo directly:
@@ -54,7 +84,7 @@ cargo run --locked -- check plainroute.conf
 cargo run --locked
 ```
 
-Running the binary without arguments loads `plainroute.conf` from the current directory and starts the proxy. `check` validates the configuration without starting it. Both `check` and `run` accept an optional configuration path.
+Running the binary without arguments loads `plainroute.conf` from the current directory and starts the proxy. With Cargo, use `cargo run --locked -- reload` and `cargo run --locked -- stop` from another terminal.
 
 The Rust integration tests start local backends and check request bodies, headers, sequential requests, upstream failures, and timeouts without Docker. The native Windows smoke test starts a temporary backend in Docker, forwards one request through Plainroute, verifies an unmatched host gets 404, and cleans up:
 
@@ -74,4 +104,4 @@ The Docker `run` command uses `plainroute.docker.conf`, publishes port 8080 on t
 
 For a quick local test, start a backend on port 3000 and send a request with `Host: example.test` to port 8080. The supplied configuration uses the loopback interface, so it is not exposed on other network interfaces.
 
-This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads. TLS, configuration reload and static-file serving are future work.
+This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads. TLS and static-file serving are future work.

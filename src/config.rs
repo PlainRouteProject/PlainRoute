@@ -11,6 +11,8 @@ use crate::pool::{HealthCheck, Pool, Upstream};
 #[derive(Debug)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub auto_reload: bool,
+    pub shutdown_timeout: Duration,
     pub routes: Vec<Route>,
     pub pools: HashMap<String, Arc<Pool>>,
     pub connect_timeout: Duration,
@@ -27,7 +29,13 @@ pub struct Route {
 
 impl Config {
     pub fn parse(input: &str) -> Result<Self, String> {
+        Self::parse_with_previous(input, None)
+    }
+
+    pub fn parse_with_previous(input: &str, previous: Option<&Self>) -> Result<Self, String> {
         let mut listen = None;
+        let mut auto_reload = None;
+        let mut shutdown_timeout = Duration::from_secs(30);
         let mut pools = HashMap::new();
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
@@ -43,6 +51,20 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["reload", mode] => {
+                    if auto_reload.is_some() {
+                        return Err(format!("line {line_number}: duplicate reload directive"));
+                    }
+                    auto_reload = Some(match *mode {
+                        "auto" => true,
+                        "manual" => false,
+                        _ => {
+                            return Err(format!(
+                                "line {line_number}: expected reload auto or reload manual"
+                            ));
+                        }
+                    });
+                }
                 ["pool", name, "{"] => {
                     if !valid_pool_name(name) {
                         return Err(format!("line {line_number}: invalid pool name '{name}'"));
@@ -51,7 +73,8 @@ impl Config {
                         return Err(format!("line {line_number}: duplicate pool '{name}'"));
                     }
                     let pool = parse_pool(&mut lines, name, line_number)?;
-                    pools.insert((*name).to_owned(), Arc::new(pool));
+                    let old = previous.and_then(|config| config.pools.get(*name));
+                    pools.insert((*name).to_owned(), pool.reuse(old));
                 }
                 ["listen", address] => {
                     if listen.is_some() {
@@ -67,9 +90,10 @@ impl Config {
                         "connect" => &mut connect_timeout,
                         "read" => &mut read_timeout,
                         "write" => &mut write_timeout,
+                        "shutdown" => &mut shutdown_timeout,
                         _ => {
                             return Err(format!(
-                                "line {line_number}: timeout must be connect, read, or write"
+                                "line {line_number}: timeout must be connect, read, write, or shutdown"
                             ));
                         }
                     };
@@ -94,7 +118,7 @@ impl Config {
                 }
                 _ => {
                     return Err(format!(
-                        "line {line_number}: expected listen, timeout, pool, or route directive"
+                        "line {line_number}: expected listen, reload, timeout, pool, or route directive"
                     ));
                 }
             }
@@ -123,6 +147,8 @@ impl Config {
         }
         Ok(Self {
             listen,
+            auto_reload: auto_reload.unwrap_or(false),
+            shutdown_timeout,
             routes,
             pools,
             connect_timeout,
@@ -402,6 +428,25 @@ mod tests {
     }
 
     #[test]
+    fn reload_is_opt_in_and_shutdown_is_bounded() {
+        let base = "listen 127.0.0.1:8080\nroute * / -> http://127.0.0.1:3000\n";
+        let defaults = Config::parse(base).unwrap();
+        assert!(!defaults.auto_reload);
+        assert_eq!(defaults.shutdown_timeout, Duration::from_secs(30));
+        let custom = Config::parse(&format!("{base}reload auto\ntimeout shutdown 500ms")).unwrap();
+        assert!(custom.auto_reload);
+        assert_eq!(custom.shutdown_timeout, Duration::from_millis(500));
+        for bad in [
+            "reload yes",
+            "reload manual\nreload auto",
+            "timeout shutdown 0s",
+            "timeout shutdown 1s\ntimeout shutdown 2s",
+        ] {
+            assert!(Config::parse(&format!("{base}{bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn parses_timeouts_and_rejects_invalid_values() {
         let base = "listen 127.0.0.1:8080\nroute * / -> http://127.0.0.1:3000\n";
         let defaults = Config::parse(base).unwrap();
@@ -423,6 +468,9 @@ mod tests {
             Config::parse(&format!("{base}timeout read 1s\ntimeout read 2s\n")).unwrap_err();
         assert_eq!(duplicate, "line 4: duplicate read timeout");
         let unknown = Config::parse(&format!("{base}timeout idle 1s\n")).unwrap_err();
-        assert_eq!(unknown, "line 3: timeout must be connect, read, or write");
+        assert_eq!(
+            unknown,
+            "line 3: timeout must be connect, read, write, or shutdown"
+        );
     }
 }

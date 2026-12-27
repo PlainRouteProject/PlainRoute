@@ -1,8 +1,11 @@
 mod config;
+mod control;
 mod pool;
+mod runtime;
 
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,13 +15,15 @@ use pingora::prelude::*;
 use pingora::proxy::FailToProxy;
 
 use config::Config;
-use pool::{HealthChecks, Upstream};
+use pool::Upstream;
+use tokio::sync::watch;
 
 struct Plainroute {
-    config: Config,
+    config: watch::Receiver<Arc<Config>>,
 }
 
 struct RequestContext {
+    config: Arc<Config>,
     upstream: Option<Arc<Upstream>>,
     started: Instant,
 }
@@ -37,6 +42,7 @@ impl ProxyHttp for Plainroute {
 
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
+            config: Arc::clone(&self.config.borrow()),
             upstream: None,
             started: Instant::now(),
         }
@@ -48,9 +54,9 @@ impl ProxyHttp for Plainroute {
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         let mut peer = HttpPeer::new(ctx.selected()?.addr, false, String::new());
-        peer.options.connection_timeout = Some(self.config.connect_timeout);
-        peer.options.read_timeout = Some(self.config.read_timeout);
-        peer.options.write_timeout = Some(self.config.write_timeout);
+        peer.options.connection_timeout = Some(ctx.config.connect_timeout);
+        peer.options.read_timeout = Some(ctx.config.read_timeout);
+        peer.options.write_timeout = Some(ctx.config.write_timeout);
         Ok(Box::new(peer))
     }
 
@@ -62,12 +68,12 @@ impl ProxyHttp for Plainroute {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         let path = session.req_header().uri.path();
-        let Some(index) = self.config.find_route(host, path) else {
+        let Some(index) = ctx.config.find_route(host, path) else {
             session.respond_error(404).await?;
             return Ok(true);
         };
         // Pin the peer and Host for the entire request, including connection reuse.
-        ctx.upstream = self.config.routes[index].pool.select();
+        ctx.upstream = ctx.config.routes[index].pool.select();
         if ctx.upstream.is_none() {
             session.respond_error(503).await?;
             return Ok(true);
@@ -192,35 +198,43 @@ fn main() {
 fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "run".to_owned());
-    if command != "check" && command != "run" {
-        return Err(usage());
-    }
-    let path = args.next().unwrap_or_else(|| "plainroute.conf".to_owned());
-    if args.next().is_some() {
-        return Err(usage());
+    let path = PathBuf::from(args.next().unwrap_or_else(|| "plainroute.conf".to_owned()));
+    if args.next().is_some() || !matches!(command.as_str(), "check" | "run" | "reload" | "stop") {
+        return Err("usage: plainroute [check|run|reload|stop] [config-file]".to_owned());
     }
 
-    let input =
-        fs::read_to_string(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
-    let config = Config::parse(&input)?;
+    // Resolve the parent, not the file. Editors can replace the file or a symlink.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = parent
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?
+        .join(path.file_name().ok_or("expected a configuration file")?);
     if command == "check" {
+        let config = Config::parse(&read_config(&path)?)?;
         println!("configuration OK: {} route(s)", config.routes.len());
         return Ok(());
     }
 
-    let listen = config.listen.to_string();
-    let mut server = Server::new(None).map_err(|error| format!("cannot start server: {error}"))?;
-    server.bootstrap();
-    if let Some(checks) = HealthChecks::new(config.pools.iter()) {
-        server.add_service(background_service("health checks", checks));
-    }
-    let mut proxy = http_proxy_service(&server.configuration, Plainroute { config });
-    proxy.add_tcp(&listen);
-    server.add_service(proxy);
-    println!("plainroute listening on {listen}");
-    server.run_forever();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start runtime: {e}"))?;
+    let result = if command == "run" {
+        let input = read_config(&path)?;
+        let config = Config::parse(&input)?;
+        runtime.block_on(runtime::serve(path, input, config))
+    } else {
+        runtime.block_on(control::send(&path, &command))
+    };
+    // A DNS lookup from a cancelled reload must not hold up process exit.
+    runtime.shutdown_background();
+    result
 }
 
-fn usage() -> String {
-    "usage: plainroute [check|run] [config-file]".to_owned()
+fn read_config(path: &Path) -> std::result::Result<String, String> {
+    fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
