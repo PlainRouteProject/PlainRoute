@@ -4,8 +4,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,18 +18,19 @@ struct Proxy {
 
 impl Proxy {
     fn start(listen_port: u16, upstream_port: u16, directives: &str) -> Self {
+        Self::with_routes(
+            listen_port,
+            &format!("{directives}route example.test / -> http://127.0.0.1:{upstream_port}\n"),
+        )
+    }
+
+    fn with_routes(listen_port: u16, routes: &str) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let directory =
             std::env::temp_dir().join(format!("plainroute-test-{}-{id}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let config = directory.join("plainroute.conf");
-        fs::write(
-            &config,
-            format!(
-                "listen 127.0.0.1:{listen_port}\n{directives}route example.test / -> http://127.0.0.1:{upstream_port}\n"
-            ),
-        )
-        .unwrap();
+        fs::write(&config, format!("listen 127.0.0.1:{listen_port}\n{routes}")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_plainroute"))
             .arg("run")
             .arg(&config)
@@ -59,6 +60,19 @@ impl Proxy {
     fn stderr(&self) -> String {
         fs::read_to_string(self.directory.join("stderr.log")).unwrap()
     }
+
+    fn wait_for_health(&self, port: u16, state: &str, count: usize) {
+        let marker = format!("server=127.0.0.1:{port} state={state}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.stderr().matches(&marker).count() < count {
+            assert!(
+                Instant::now() < deadline,
+                "missing {marker} in {}",
+                self.stderr()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for Proxy {
@@ -86,7 +100,7 @@ struct Message {
     body: Vec<u8>,
 }
 
-fn read_message(reader: &mut BufReader<TcpStream>) -> Message {
+fn read_message(reader: &mut impl BufRead) -> Message {
     let mut first_line = String::new();
     reader.read_line(&mut first_line).unwrap();
     assert!(
@@ -130,6 +144,161 @@ fn connect(port: u16) -> BufReader<TcpStream> {
 fn send(reader: &mut BufReader<TcpStream>, request: &str) -> Message {
     reader.get_mut().write_all(request.as_bytes()).unwrap();
     read_message(reader)
+}
+
+struct TestServer {
+    port: u16,
+    health: Arc<AtomicU16>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start(label: &'static str, initial_status: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health = Arc::new(AtomicU16::new(initial_status));
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::clone(&health);
+        let done = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut stream = connection.unwrap();
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let req = read_message(&mut BufReader::new(&mut stream));
+                assert_eq!(req.headers["host"], format!("127.0.0.1:{port}"));
+                let (code, body) = if req.first_line.starts_with("GET /ready ") {
+                    let code = status.load(Ordering::Relaxed);
+                    if code == 0 {
+                        // Hold the probe open until the proxy's timeout closes it.
+                        let mut byte = [0];
+                        match stream.read(&mut byte) {
+                            Ok(0) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                            result => panic!("expected probe cancellation, got {result:?}"),
+                        }
+                        continue;
+                    }
+                    (code, "")
+                } else {
+                    assert_eq!(req.headers["x-forwarded-host"], "example.test");
+                    (200, label)
+                };
+                let response = format!(
+                    "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        Self {
+            port,
+            health,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(worker) = self.worker.take() {
+            let result = worker.join();
+            if !thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+fn pool_config(a: &TestServer, b: &TestServer, health: &str) -> String {
+    format!(
+        "pool api {{
+            server http://127.0.0.1:{}
+            server http://127.0.0.1:{}
+            {health}
+        }}
+        route example.test / -> api
+        route example.test /v2 -> api",
+        a.port, b.port
+    )
+}
+
+fn get(client: &mut BufReader<TcpStream>, path: &str) -> Message {
+    send(
+        client,
+        &format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n\r\n"),
+    )
+}
+
+#[test]
+fn round_robin_is_shared_across_routes_and_keepalive_requests() {
+    let a = TestServer::start("a", 503);
+    let b = TestServer::start("b", 503);
+    let port = free_port();
+    let _proxy = Proxy::with_routes(port, &pool_config(&a, &b, ""));
+    let mut client = connect(port);
+    for (path, expected) in [("/", "a"), ("/v2", "b"), ("/v2", "a"), ("/", "b")] {
+        let response = get(&mut client, path);
+        assert!(response.first_line.contains(" 200 "));
+        assert_eq!(response.body, expected.as_bytes());
+    }
+}
+
+#[test]
+fn checks_remove_failed_servers_and_restore_them_without_client_traffic() {
+    let a = TestServer::start("a", 204);
+    let b = TestServer::start("b", 503);
+    let port = free_port();
+    let proxy = Proxy::with_routes(port, &pool_config(&a, &b, "health /ready every 50ms"));
+    proxy.wait_for_health(a.port, "healthy", 1);
+    proxy.wait_for_health(b.port, "unhealthy", 1);
+    let mut client = connect(port);
+    assert_eq!(get(&mut client, "/").body, b"a");
+    assert_eq!(get(&mut client, "/").body, b"a");
+    b.health.store(200, Ordering::Relaxed);
+    proxy.wait_for_health(b.port, "healthy", 1);
+    assert_eq!(get(&mut client, "/").body, b"a");
+    assert_eq!(get(&mut client, "/").body, b"b");
+    a.health.store(500, Ordering::Relaxed);
+    proxy.wait_for_health(a.port, "unhealthy", 1);
+    assert_eq!(get(&mut client, "/").body, b"b");
+    assert_eq!(get(&mut client, "/").body, b"b");
+    b.health.store(302, Ordering::Relaxed);
+    proxy.wait_for_health(b.port, "unhealthy", 2);
+    assert!(get(&mut client, "/").first_line.contains(" 503 "));
+    a.health.store(200, Ordering::Relaxed);
+    proxy.wait_for_health(a.port, "healthy", 2);
+    assert_eq!(get(&mut connect(port), "/").body, b"a");
+}
+
+#[test]
+fn stalled_probe_times_out_and_only_affects_its_own_server() {
+    let a = TestServer::start("a", 200);
+    let b = TestServer::start("b", 200);
+    let port = free_port();
+    let proxy = Proxy::with_routes(
+        port,
+        &pool_config(&a, &b, "health /ready every 100ms timeout 250ms"),
+    );
+    proxy.wait_for_health(a.port, "healthy", 1);
+    proxy.wait_for_health(b.port, "healthy", 1);
+    b.health.store(0, Ordering::Relaxed);
+    proxy.wait_for_health(b.port, "unhealthy", 1);
+    let mut client = connect(port);
+    assert_eq!(get(&mut client, "/").body, b"a");
+    assert_eq!(get(&mut client, "/").body, b"a");
+    b.health.store(200, Ordering::Relaxed);
+    proxy.wait_for_health(b.port, "healthy", 2);
+    assert_eq!(get(&mut client, "/").body, b"a");
+    assert_eq!(get(&mut client, "/").body, b"b");
 }
 
 #[test]

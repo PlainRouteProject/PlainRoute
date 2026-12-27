@@ -1,8 +1,10 @@
 mod config;
+mod pool;
 
 use std::env;
 use std::fs;
 use std::process;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -10,14 +12,23 @@ use pingora::prelude::*;
 use pingora::proxy::FailToProxy;
 
 use config::Config;
+use pool::{HealthChecks, Upstream};
 
 struct Plainroute {
     config: Config,
 }
 
 struct RequestContext {
-    route: Option<usize>,
+    upstream: Option<Arc<Upstream>>,
     started: Instant,
+}
+
+impl RequestContext {
+    fn selected(&self) -> Result<&Upstream> {
+        self.upstream
+            .as_deref()
+            .ok_or_else(|| Error::explain(InternalError, "missing upstream"))
+    }
 }
 
 #[async_trait]
@@ -26,7 +37,7 @@ impl ProxyHttp for Plainroute {
 
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
-            route: None,
+            upstream: None,
             started: Instant::now(),
         }
     }
@@ -36,8 +47,7 @@ impl ProxyHttp for Plainroute {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let route = &self.config.routes[ctx.route.expect("route selected in request_filter")];
-        let mut peer = HttpPeer::new(route.upstream_addr, false, String::new());
+        let mut peer = HttpPeer::new(ctx.selected()?.addr, false, String::new());
         peer.options.connection_timeout = Some(self.config.connect_timeout);
         peer.options.read_timeout = Some(self.config.read_timeout);
         peer.options.write_timeout = Some(self.config.write_timeout);
@@ -52,9 +62,14 @@ impl ProxyHttp for Plainroute {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         let path = session.req_header().uri.path();
-        ctx.route = self.config.find_route(host, path);
-        if ctx.route.is_none() {
+        let Some(index) = self.config.find_route(host, path) else {
             session.respond_error(404).await?;
+            return Ok(true);
+        };
+        // Pin the peer and Host for the entire request, including connection reuse.
+        ctx.upstream = self.config.routes[index].pool.select();
+        if ctx.upstream.is_none() {
+            session.respond_error(503).await?;
             return Ok(true);
         }
         Ok(false)
@@ -66,8 +81,7 @@ impl ProxyHttp for Plainroute {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        let route = &self.config.routes[ctx.route.expect("route selected in request_filter")];
-        upstream_request.insert_header("Host", route.upstream_host.as_str())?;
+        upstream_request.insert_header("Host", ctx.selected()?.host.as_str())?;
         upstream_request.remove_header("Forwarded");
         upstream_request.remove_header("X-Real-IP");
         let forwarded_headers: Vec<_> = upstream_request
@@ -108,8 +122,9 @@ impl ProxyHttp for Plainroute {
             .map(|header| header.status.as_u16())
             .unwrap_or(0);
         let upstream = ctx
-            .route
-            .map(|index| self.config.routes[index].upstream_addr.to_string())
+            .upstream
+            .as_ref()
+            .map(|server| server.addr.to_string())
             .unwrap_or_else(|| "-".to_owned());
         let error = error.map(|value| value.etype().as_str()).unwrap_or("-");
         println!(
@@ -196,6 +211,9 @@ fn run() -> std::result::Result<(), String> {
     let listen = config.listen.to_string();
     let mut server = Server::new(None).map_err(|error| format!("cannot start server: {error}"))?;
     server.bootstrap();
+    if let Some(checks) = HealthChecks::new(config.pools.iter()) {
+        server.add_service(background_service("health checks", checks));
+    }
     let mut proxy = http_proxy_service(&server.configuration, Plainroute { config });
     proxy.add_tcp(&listen);
     server.add_service(proxy);
