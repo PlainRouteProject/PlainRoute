@@ -1,0 +1,60 @@
+# Upstreams and protocols
+
+Start with a single backend. Plainroute keeps the original path and query, sends the backend address as `Host`, and passes the client's original authority in `X-Forwarded-Host`.
+
+```text
+listen 127.0.0.1:8080
+route example.test / -> https://api.example.test
+```
+
+Use a URL containing only the scheme, host and optional port. The default port is 80 for HTTP and 443 for HTTPS. Plainroute resolves each hostname to one address when it loads the configuration. Reload to pick up a DNS change.
+
+## Trust a private certificate authority
+
+```text
+listen 127.0.0.1:8080
+route example.test / -> https://10.2.0.10:8443 sni api.internal ca pki/roots.pem
+```
+
+HTTPS verifies the server certificate chain and name against the system trust store by default. The optional `ca` path selects a PEM bundle of trusted certificates for that backend. Relative paths start in the configuration directory. An empty or malformed bundle fails configuration validation. Replace the bundle and reload to rotate trust.
+
+By default the backend URL supplies the name to verify. Use `sni` to select and verify a different certificate name when connecting by IP. It leaves the backend HTTP authority unchanged. A failed TLS handshake on a direct route returns `502`. Active checks use the same certificate and protocol settings as proxy requests.
+
+## Share traffic across a pool
+
+```text
+listen 127.0.0.1:8080
+
+pool api {
+    server https://api1.internal ca pki/roots.pem weight 3
+    server https://api2.internal ca pki/roots.pem
+    health /ready every 5s timeout 2s
+}
+
+route example.test / -> api
+```
+
+The default policy is `balance round_robin`. Each weight is an integer from 1 through 65535 and defaults to 1. With both servers healthy the first server above receives three requests out of every four. Plainroute spreads the requests across the cycle.
+
+For work that varies in duration, add `balance least_connections` inside the pool. Plainroute chooses the lowest count of active requests divided by weight. Weighted round robin breaks ties. Each WebSocket occupies one slot until the tunnel closes. Each active HTTP/2 stream counts separately. Idle keep-alive connections do not affect selection.
+
+Both policies exclude unhealthy servers. With a `health` directive, every server starts out of rotation until a GET returns a 2xx status. An error, timeout or other status removes the server until its next success. If no server is ready, the client receives `503`. Without checks all servers are eligible immediately.
+
+## HTTP/2, gRPC and WebSocket
+
+```text
+listen 127.0.0.1:8443 https
+tls cert.pem key.pem
+
+route example.test /echo.Service -> http://127.0.0.1:50051 h2
+route example.test /chat -> http://127.0.0.1:9000
+route example.test / -> https://api.internal h2 ca pki/roots.pem
+```
+
+TLS listeners negotiate HTTP/2 or HTTP/1.1 through ALPN. A cleartext listener also accepts HTTP/2 prior knowledge using the HTTP/2 connection preface.
+
+Backends use HTTP/1.1 by default. Add `h2` to a direct backend or individual pool server for HTTP/2. With `http://` this requires a backend that speaks cleartext HTTP/2 from the first byte. With `https://` Plainroute offers HTTP/2 via ALPN. A TLS backend that omits ALPN can fall back to HTTP/1.1.
+
+Use HTTP/2 on both sides for native gRPC. The first route above covers methods such as `/echo.Service/Watch`. For WebSocket, use HTTP/1.1 Upgrade and leave `h2` off the backend. Set `timeout read` and `timeout write` to accommodate the expected idle intervals of long-running streams.
+
+Run `cargo test --test http_proxy protocols::` for the loopback tests. They cover certificate verification, trust rotation, health checks, balancing, HTTP/2 multiplexing, gRPC streaming and cancellation, and WebSocket text, binary and close frames.

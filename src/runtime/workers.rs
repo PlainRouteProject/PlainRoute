@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use pingora::apps::ServerApp;
 use pingora::listeners::tls::Acceptor;
@@ -10,6 +11,7 @@ use pingora::protocols::{GetSocketDigest, SocketDigest};
 use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
 use pingora::services::listening::Service;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{oneshot, watch};
@@ -22,6 +24,7 @@ use crate::{Plainroute, config::Config};
 struct Worker {
     handle: Handle,
     proxy: Arc<HttpProxy<Plainroute>>,
+    h2c: Arc<HttpProxy<Plainroute>>,
     stop: oneshot::Sender<()>,
     thread: thread::JoinHandle<()>,
 }
@@ -52,6 +55,13 @@ impl Workers {
                     config: config.clone(),
                 },
             ));
+            let mut h2c = http_proxy(
+                &conf,
+                Plainroute {
+                    config: config.clone(),
+                },
+            );
+            h2c.server_options.get_or_insert_default().h2c = true;
             let (stop, closed) = oneshot::channel();
             let thread = thread::Builder::new()
                 .name(format!("plainroute-{i}"))
@@ -63,6 +73,7 @@ impl Workers {
             pool.workers.push(Worker {
                 handle,
                 proxy,
+                h2c: Arc::new(h2c),
                 stop,
                 thread,
             });
@@ -81,10 +92,11 @@ impl Workers {
         let worker = &self.workers[self.next];
         self.next = (self.next + 1) % self.workers.len();
         let proxy = Arc::clone(&worker.proxy);
+        let h2c = Arc::clone(&worker.h2c);
         let socket = socket.into_std()?;
         clients.spawn_on(
             async move {
-                let stream = match register(socket, peer) {
+                let mut stream = match register(socket, peer) {
                     Ok(stream) => stream,
                     Err(e) => {
                         eprintln!("cannot register client socket: {e}");
@@ -99,7 +111,20 @@ impl Workers {
                         };
                         tls
                     }
-                    None => Box::new(stream),
+                    None => {
+                        let protocol = tokio::select! {
+                            _ = shutdown.changed() => return,
+                            result = tokio::time::timeout(Duration::from_secs(60), http2_preface(&mut stream)) => result,
+                        };
+                        match protocol {
+                            Ok(Ok(true)) => {
+                                Service::handle_event(Box::new(stream), h2c, shutdown).await;
+                                return;
+                            }
+                            Ok(Ok(false)) => Box::new(stream),
+                            _ => return,
+                        }
+                    }
                 };
                 Service::handle_event(stream, proxy, shutdown).await;
             },
@@ -111,8 +136,27 @@ impl Workers {
     pub async fn cleanup(&self) {
         for worker in &self.workers {
             worker.proxy.cleanup().await;
+            worker.h2c.cleanup().await;
         }
     }
+}
+
+// Pingora's h2c peek waits for 24 bytes even for short HTTP/1 requests.
+// Match progressively before handing a complete preface to the h2c service.
+// This also keeps stalled first reads cancellable on graceful shutdown.
+async fn http2_preface(stream: &mut Stream) -> io::Result<bool> {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut buf = [0; PREFACE.len()];
+    let mut filled = 0;
+    while filled < buf.len() && PREFACE.starts_with(&buf[..filled]) {
+        let n = stream.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        filled += n;
+    }
+    stream.rewind(&buf[..filled]);
+    Ok(buf == PREFACE)
 }
 
 impl Drop for Workers {

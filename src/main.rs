@@ -28,7 +28,7 @@ struct Plainroute {
 struct RequestContext {
     config: Arc<Config>,
     https: bool,
-    upstream: Option<Arc<Upstream>>,
+    upstream: Option<pool::Selection>,
     started: Instant,
 }
 
@@ -62,7 +62,7 @@ impl ProxyHttp for Plainroute {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let mut peer = HttpPeer::new(ctx.selected()?.addr, false, String::new());
+        let mut peer = ctx.selected()?.peer();
         peer.options.connection_timeout = Some(ctx.config.connect_timeout);
         peer.options.read_timeout = Some(ctx.config.read_timeout);
         peer.options.write_timeout = Some(ctx.config.write_timeout);
@@ -80,11 +80,22 @@ impl ProxyHttp for Plainroute {
             session.respond_error(400).await?;
             return Ok(true);
         }
+        let req = session.req_header();
+        if let Some(authority) = req.uri.authority()
+            && let Some(host) = req.headers.get("host")
+            && !host
+                .as_bytes()
+                .eq_ignore_ascii_case(authority.as_str().as_bytes())
+        {
+            session.respond_error(400).await?;
+            return Ok(true);
+        }
         let host = session
             .req_header()
             .headers
             .get("host")
             .and_then(|value| value.to_str().ok())
+            .or_else(|| session.req_header().uri.authority().map(|a| a.as_str()))
             .unwrap_or("");
         let path = session.req_header().uri.path();
         let Some(index) = ctx.config.find_route(host, path) else {
@@ -127,6 +138,8 @@ impl ProxyHttp for Plainroute {
         }
         if let Some(host) = session.req_header().headers.get("host") {
             upstream_request.insert_header("X-Forwarded-Host", host.clone())?;
+        } else if let Some(host) = session.req_header().uri.authority() {
+            upstream_request.insert_header("X-Forwarded-Host", host.as_str())?;
         }
         if let Some(client_ip) = session
             .as_downstream()
@@ -149,6 +162,7 @@ impl ProxyHttp for Plainroute {
             .headers
             .get("host")
             .and_then(|value| value.to_str().ok())
+            .or_else(|| session.req_header().uri.authority().map(|a| a.as_str()))
             .unwrap_or("-");
         let path = session.req_header().uri.path();
         let status = session

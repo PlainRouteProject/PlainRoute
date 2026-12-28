@@ -4,11 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pingora::http::RequestHeader;
-use url::Url;
-
-use crate::pool::{HealthCheck, Pool, Upstream};
+mod upstreams;
+use crate::pool::Pool;
 use crate::static_files::Site;
+#[cfg(test)]
+use upstreams::parse_health;
+use upstreams::{parse_pool, parse_upstream};
 
 #[derive(Debug)]
 pub struct Config {
@@ -103,7 +104,12 @@ impl Config {
                     if pools.contains_key(*name) {
                         return Err(format!("line {line_number}: duplicate pool '{name}'"));
                     }
-                    let pool = parse_pool(&mut lines, name, line_number)?;
+                    let pool = parse_pool(
+                        &mut lines,
+                        name,
+                        line_number,
+                        path.parent().unwrap_or(Path::new(".")),
+                    )?;
                     let old = previous.and_then(|config| config.pools.get(*name));
                     pools.insert((*name).to_owned(), pool.reuse(old));
                 }
@@ -223,11 +229,13 @@ fn parse_target(
         [name] if pools.contains_key(*name) => Ok(Target::Proxy(Arc::clone(&pools[*name]))),
         ["static", ..] => Err("expected static <directory> [spa]".to_owned()),
         [name] if valid_pool_name(name) => Err(format!("unknown pool '{name}'")),
-        [url] => Ok(Target::Proxy(Arc::new(Pool::new(
-            vec![parse_upstream(url)?],
+        [url, options @ ..] => Ok(Target::Proxy(Arc::new(Pool::new(
+            vec![parse_upstream(url, options, dir)?],
             None,
         )))),
-        _ => Err("expected a pool, http:// upstream, or static <directory> [spa]".to_owned()),
+        _ => Err(
+            "expected a pool, http:// or https:// upstream, or static <directory> [spa]".to_owned(),
+        ),
     }
 }
 
@@ -248,75 +256,6 @@ fn valid_pool_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-}
-
-fn parse_pool<'a>(
-    lines: &mut impl Iterator<Item = (usize, &'a str)>,
-    name: &str,
-    start: usize,
-) -> Result<Pool, String> {
-    let mut servers = Vec::new();
-    let mut health = None;
-    for (number, line) in lines {
-        let parts: Vec<_> = line.split_whitespace().collect();
-        match parts.as_slice() {
-            ["server", url] => {
-                let server = parse_upstream(url).map_err(|err| format!("line {number}: {err}"))?;
-                if servers.contains(&server) {
-                    return Err(format!("line {number}: duplicate server in pool '{name}'"));
-                }
-                servers.push(server);
-            }
-            ["health", path, options @ ..] => {
-                if health.is_some() {
-                    return Err(format!(
-                        "line {number}: duplicate health check in pool '{name}'"
-                    ));
-                }
-                health = Some(
-                    parse_health(path, options).map_err(|err| format!("line {number}: {err}"))?,
-                );
-            }
-            ["}"] => {
-                if servers.is_empty() {
-                    return Err(format!(
-                        "line {start}: pool '{name}' needs at least one server"
-                    ));
-                }
-                return Ok(Pool::new(servers, health));
-            }
-            _ => {
-                return Err(format!(
-                    "line {number}: expected server, health, or }} in pool '{name}'"
-                ));
-            }
-        }
-    }
-    Err(format!("line {start}: unclosed pool '{name}'"))
-}
-
-fn parse_health(path: &str, options: &[&str]) -> Result<HealthCheck, String> {
-    if !path.starts_with('/') || RequestHeader::build("GET", path.as_bytes(), None).is_err() {
-        return Err("expected a health check path such as /health".to_owned());
-    }
-    let mut every = None;
-    let mut timeout = None;
-    for pair in options.chunks(2) {
-        match pair {
-            ["every", value] if every.is_none() => {
-                every = Some(parse_duration(value, "health check interval (every)")?);
-            }
-            ["timeout", value] if timeout.is_none() => {
-                timeout = Some(parse_duration(value, "health check timeout")?);
-            }
-            _ => return Err("expected health /path [every 5s] [timeout 2s]".to_owned()),
-        }
-    }
-    Ok(HealthCheck {
-        path: path.to_owned(),
-        every: every.unwrap_or(Duration::from_secs(5)),
-        timeout: timeout.unwrap_or(Duration::from_secs(2)),
-    })
 }
 
 fn parse_duration(value: &str, field: &str) -> Result<Duration, String> {
@@ -362,39 +301,6 @@ fn path_matches(prefix: &str, path: &str) -> bool {
             && (prefix.ends_with('/') || path.as_bytes().get(prefix.len()) == Some(&b'/')))
 }
 
-fn parse_upstream(value: &str) -> Result<Upstream, String> {
-    let url = Url::parse(value).map_err(|error| format!("invalid upstream URL: {error}"))?;
-    if url.scheme() != "http" {
-        return Err("only http:// upstreams are supported for now".to_owned());
-    }
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err("upstream must contain only scheme, host, and optional port".to_owned());
-    }
-    let host = url.host_str().ok_or("upstream URL is missing a host")?;
-    let port = url
-        .port_or_known_default()
-        .ok_or("upstream URL is missing a port")?;
-    let address = url
-        .socket_addrs(|| None)
-        .map_err(|error| format!("cannot resolve upstream {host}: {error}"))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("cannot resolve upstream {host}"))?;
-    let host_header = match url.port() {
-        Some(_) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    };
-    Ok(Upstream {
-        addr: address,
-        host: host_header,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,7 +342,7 @@ mod tests {
             ("pool api {\n}", 3, "at least one server"),
             (start, 3, "unclosed pool"),
             ("pool bad/name {", 3, "pool name"),
-            ("pool api {\nserver https://example.test\n}", 4, "http://"),
+            ("pool api {\nserver ftp://example.test\n}", 4, "http://"),
             (
                 "pool api {\nserver http://127.0.0.1:3001\n}\npool api {",
                 6,
