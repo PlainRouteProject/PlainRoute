@@ -1,0 +1,96 @@
+name: Docker Hub
+
+on:
+  workflow_call:
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      target:
+        description: What to refresh from main
+        type: choice
+        options: [latest, overview]
+        required: true
+  push:
+    branches: [main]
+    paths: [docs/docker-hub.md]
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    name: Publish and verify latest
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'latest')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: docker-hub-latest
+      cancel-in-progress: false
+    env:
+      IMAGE: miladsade96/plainroute
+    steps:
+      - name: Select the highest stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | grep -Ex 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+            | sort -V | tail -n 1)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$version" ]]; then
+            echo "Keeping latest on the newer release $version."
+            exit 0
+          fi
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$version" --jq .sha)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Authenticate to Docker Hub
+        if: steps.release.outputs.version
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username miladsade96 --password-stdin
+      - name: Copy the release manifest and verify the public tag
+        if: steps.release.outputs.version
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          source="$IMAGE@$digest"
+          docker pull "$source"
+          test "$(docker image inspect "$source" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$source"
+          test "$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')" = "$digest"
+          docker pull "$IMAGE:latest"
+          docker run --rm --network none "$IMAGE:latest" check
+          echo "$IMAGE:latest matches $VERSION at $digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign out of Docker Hub
+        if: always() && steps.release.outputs.version
+        run: docker logout docker.io
+
+  overview:
+    name: Update the Docker Hub project page
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || inputs.target == 'overview')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: docker-hub-overview
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sync the description and overview
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: python3 scripts/sync-docker-hub.py
