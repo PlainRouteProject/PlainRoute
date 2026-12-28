@@ -97,6 +97,33 @@ fn compression_negotiates_and_cached_files_follow_edits() {
     );
 }
 
+#[test]
+fn cached_directory_tracks_which_index_was_selected() {
+    let proxy = Proxy::with_files(
+        "cache 60s\nroute * / -> static pages index first.html next.htm",
+        |dir| {
+            fs::create_dir(dir.join("pages")).unwrap();
+            fs::write(dir.join("pages/next.htm"), "next").unwrap();
+        },
+    );
+    let pages = proxy.directory.path().join("pages");
+    let stamp = fs::metadata(pages.join("next.htm"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let get = || fetch(&proxy, "GET", "/", "");
+    assert_eq!(get().body, b"next");
+    assert!(get().headers.contains_key("age"));
+    let mut first = fs::File::create(pages.join("first.html")).unwrap();
+    first.write_all(b"main").unwrap();
+    first.set_modified(stamp).unwrap();
+    drop(first);
+    assert_eq!(get().body, b"main");
+    assert!(get().headers.contains_key("age"));
+    fs::remove_file(pages.join("first.html")).unwrap();
+    assert_eq!(get().body, b"next");
+}
+
 // A counter in each response identifies the precise origin request, even
 // when different cached variants are served over separate worker connections.
 struct Origin {

@@ -131,7 +131,7 @@ impl Exchange {
         https: bool,
         mtime: Option<SystemTime>,
         length: u64,
-        index: bool,
+        index: Option<usize>,
     ) -> Result<bool> {
         if !config.enabled() {
             return Ok(false);

@@ -18,6 +18,7 @@ const CHUNK: u64 = 64 * 1024;
 pub struct Site {
     root: Arc<Dir>,
     spa: bool,
+    indexes: Arc<[String]>,
 }
 
 struct Asset {
@@ -25,7 +26,7 @@ struct Asset {
     len: u64,
     mime: &'static str,
     modified: Option<std::time::SystemTime>,
-    index: bool,
+    index: Option<usize>,
 }
 
 enum Lookup {
@@ -34,13 +35,28 @@ enum Lookup {
 }
 
 impl Site {
-    pub fn open(path: &Path, spa: bool) -> Result<Self, String> {
+    pub fn open(path: &Path, options: &[&str]) -> Result<Self, String> {
+        let (spa, names) = match options {
+            [] | ["spa"] => (!options.is_empty(), &[INDEX][..]),
+            ["index", names @ ..]
+                if !names.is_empty()
+                    && names.iter().all(|n| {
+                        !n.starts_with('.')
+                            && n.bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                    }) =>
+            {
+                (false, names)
+            }
+            _ => return Err("expected static <directory> [spa | index <filename> ...]".into()),
+        };
         // Only the configured root is opened with ambient filesystem access.
         let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())
             .map_err(|e| format!("cannot open static root '{}': {e}", path.display()))?;
         let site = Self {
             root: Arc::new(root),
             spa,
+            indexes: names.iter().map(|name| name.to_string()).collect(),
         };
         if spa {
             site.file(Path::new(INDEX)).map_err(|e| {
@@ -160,12 +176,15 @@ impl Site {
     }
 
     fn index(&self, directory: &Path, trailing_slash: bool) -> io::Result<Lookup> {
-        let asset = self.file(&directory.join(INDEX))?;
-        if trailing_slash {
-            Ok(Lookup::File(asset))
-        } else {
-            Ok(Lookup::AddSlash)
+        for name in self.indexes.iter() {
+            match self.file(&directory.join(name)) {
+                Ok(asset) if trailing_slash => return Ok(Lookup::File(asset)),
+                Ok(_) => return Ok(Lookup::AddSlash),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
         }
+        Err(ErrorKind::NotFound.into())
     }
 
     fn file(&self, path: &Path) -> io::Result<Asset> {
@@ -190,7 +209,9 @@ impl Site {
             len: metadata.len(),
             mime,
             modified: metadata.modified().ok(),
-            index: path.file_name().is_some_and(|name| name == INDEX),
+            index: path
+                .file_name()
+                .and_then(|name| self.indexes.iter().position(|n| name == n.as_str())),
         })
     }
 }

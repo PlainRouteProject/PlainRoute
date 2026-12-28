@@ -239,19 +239,17 @@ fn parse_target(
     pools: &HashMap<String, Arc<Pool>>,
 ) -> Result<Target, String> {
     match args {
-        ["static", root] | ["static", root, "spa"] => {
-            Site::open(&dir.join(root), args.len() == 3).map(Target::Static)
-        }
+        ["static", root, options @ ..] => Site::open(&dir.join(root), options).map(Target::Static),
         // A single name can still refer to a pre-existing pool called "static".
         [name] if pools.contains_key(*name) => Ok(Target::Proxy(Arc::clone(&pools[*name]))),
-        ["static", ..] => Err("expected static <directory> [spa]".to_owned()),
+        ["static", ..] => Err("expected static <directory> [spa | index <filename> ...]".to_owned()),
         [name] if valid_pool_name(name) => Err(format!("unknown pool '{name}'")),
         [url, options @ ..] => Ok(Target::Proxy(Arc::new(Pool::new(
             vec![parse_upstream(url, options, dir)?],
             None,
         )))),
         _ => Err(
-            "expected a pool, http:// or https:// upstream, or static <directory> [spa]".to_owned(),
+            "expected a pool, http:// or https:// upstream, or static <directory> [spa | index <filename> ...]".to_owned(),
         ),
     }
 }

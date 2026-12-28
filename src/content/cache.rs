@@ -140,7 +140,7 @@ impl Freshness {
 pub(super) struct FileVersion {
     pub mtime: SystemTime,
     pub length: u64,
-    pub index: bool,
+    pub index: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
