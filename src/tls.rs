@@ -17,22 +17,27 @@ use tokio::time::timeout;
 pub struct Certificates {
     pub default: Option<Arc<CertifiedKey>>,
     pub by_name: HashMap<String, Arc<CertifiedKey>>,
-    pub auto: Option<Arc<crate::acme::Resolver>>,
+    pub auto: HashMap<String, Arc<crate::acme::Resolver>>,
+    pub auto_default: Option<String>,
 }
 
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let name = hello.server_name().map(str::to_ascii_lowercase);
+        let named = name.as_ref().and_then(|n| self.auto.get(n));
         if rustls_acme::is_tls_alpn_challenge(&hello) {
-            return self.auto.as_ref()?.resolve(hello);
+            return named?.resolve(hello);
         }
-        if let Some(name) = hello.server_name()
-            && let Some(key) = self.by_name.get(&name.to_ascii_lowercase())
-        {
+        if let Some(resolver) = named {
+            return resolver.resolve(hello);
+        }
+        if let Some(key) = name.as_ref().and_then(|n| self.by_name.get(n)) {
             return Some(Arc::clone(key));
         }
-        self.auto
+        self.auto_default
             .as_ref()
-            .and_then(|auto| auto.resolve(hello))
+            .and_then(|n| self.auto.get(n))
+            .and_then(|r| r.resolve(hello))
             .or_else(|| self.default.clone())
     }
 }
@@ -90,7 +95,7 @@ pub fn server(certificates: Certificates) -> Result<Arc<ServerConfig>, String> {
     pingora::tls::install_default_crypto_provider();
     let provider = rustls::crypto::CryptoProvider::get_default()
         .ok_or("could not initialize the TLS provider")?;
-    let auto = certificates.auto.is_some();
+    let auto = !certificates.auto.is_empty();
     let mut config = ServerConfig::builder_with_provider(Arc::clone(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("protocol configuration failed: {e}"))?

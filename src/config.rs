@@ -56,6 +56,7 @@ impl Config {
         let mut sites = HashMap::new();
         let mut site_settings = Vec::new();
         let mut certificates = Vec::new();
+        let mut contact = None;
         let mut http3 = None;
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
@@ -81,6 +82,10 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["acme_email", email] if contact.is_none() => {
+                    crate::listeners::validate_email(email, line_number)?;
+                    contact = Some(*email);
+                }
                 ["site", names @ .., "{"] => {
                     let block = sites::parse(names, line_number, &mut lines)?;
                     let settings = site_settings.len();
@@ -214,12 +219,7 @@ impl Config {
         }
 
         for (line, name, args) in certificates {
-            match args.as_slice() {
-                [cert, key] if *cert != "auto" => {
-                    listeners.parse(line, &["sni", name, cert, key])?
-                }
-                _ => return Err(format!("line {line}: expected https <chain.pem> <key.pem>")),
-            }
+            listeners.site_certificate(line, name, &args, contact)?;
         }
         if !sites.is_empty() {
             listeners.site_defaults();
@@ -399,6 +399,35 @@ fn path_matches(prefix: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_acme_clients_share_alias_policy_but_have_independent_state() {
+        pingora::tls::install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plainroute.conf");
+        let text = "site web.test www.test {\nhttps auto staging\nproxy http://127.0.0.1:8080\n}\n\
+            site api.test {\nhttps auto admin@example.test staging\nproxy http://127.0.0.1:8081\n}\n\
+            acme_email owner@example.test";
+        let config = Config::load(text, &path, None).unwrap();
+        assert_eq!(config.listeners.automatic.len(), 3);
+        assert_eq!(config.listeners.addresses.len(), 2);
+        assert!(Arc::ptr_eq(
+            &config.sites["web.test"],
+            &config.sites["www.test"]
+        ));
+        let next = Config::load(
+            &text.replace("www.test", "alias.test"),
+            &path,
+            Some(&config),
+        )
+        .unwrap();
+        let old = &config.listeners.automatic;
+        let new = &next.listeners.automatic;
+        assert!(Arc::ptr_eq(&old["web.test"], &new["web.test"]));
+        assert!(!Arc::ptr_eq(&old["web.test"], &old["www.test"]));
+        assert!(!new.contains_key("www.test"));
+        assert!(!dir.path().join(".plainroute-acme").exists());
+    }
 
     #[test]
     fn accepts_named_pools_before_or_after_routes() {

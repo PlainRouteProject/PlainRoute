@@ -1,6 +1,7 @@
-//! One automatic default certificate, issued with TLS-ALPN-01. The ACME
+//! Independent automatic certificates, issued with TLS-ALPN-01. The ACME
 //! client manages the order and renewal schedule. Only validated, persisted
 //! keys become visible to ordinary HTTP clients.
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,7 +14,7 @@ use rustls::sign::CertifiedKey;
 use rustls_acme::{
     AccountCache, AcmeConfig, AcmeState, CertCache, EventError, EventOk, ResolvesServerCertAcme,
 };
-use tokio::task::JoinSet;
+use tokio::task::JoinHandle;
 
 #[cfg(test)]
 mod tests;
@@ -91,8 +92,11 @@ impl Automatic {
             directory,
             active: Arc::clone(&active),
         };
-        let state = AcmeConfig::new([&settings.domain])
-            .contact_push(format!("mailto:{}", settings.email))
+        let mut config = AcmeConfig::new([&settings.domain]);
+        if !settings.email.is_empty() {
+            config = config.contact_push(format!("mailto:{}", settings.email));
+        }
+        let state = config
             .directory_lets_encrypt(!settings.staging)
             .cache(cache)
             .state();
@@ -108,41 +112,55 @@ impl Automatic {
     }
 }
 
-pub fn update(automatic: Option<&Arc<Automatic>>, renewals: &mut JoinSet<()>) {
-    while renewals.try_join_next().is_some() {}
-    let Some(auto) = automatic else {
-        renewals.abort_all();
-        return;
-    };
-    let Some(mut state) = auto.pending.lock().unwrap().take() else {
-        // An unrelated reload must not restart account registration, lose an
-        // in-progress challenge, or reset the retry timer.
-        return;
-    };
-    renewals.abort_all();
-    let domain = auto.settings.domain.clone();
-    renewals.spawn(async move {
-        while let Some(event) = state.next().await {
-            // Do not log raw ACME responses or key material.
-            let message = match event {
-                Ok(EventOk::CertCacheStore) => "certificate installed",
-                Ok(EventOk::DeployedCachedCert) => "loaded cached certificate",
-                Ok(EventOk::DeployedNewCert | EventOk::AccountCacheStore) => continue,
-                Err(EventError::Order(_)) => "order failed, will retry",
-                Err(EventError::CertCacheStore(_)) => {
-                    "cannot validate or persist new certificate, previous certificate retained"
-                }
-                Err(EventError::CertCacheLoad(_) | EventError::CachedCertParse(_)) => {
-                    "cannot load cached certificate"
-                }
-                Err(EventError::AccountCacheLoad(_) | EventError::AccountCacheStore(_)) => {
-                    "cannot read or write account cache"
-                }
-                Err(EventError::NewCertParse(_)) => "invalid certificate received",
-            };
-            eprintln!("ACME {domain}: {message}");
+#[derive(Default)]
+pub struct Renewals(HashMap<String, (Arc<Automatic>, JoinHandle<()>)>);
+
+impl Renewals {
+    pub fn update(&mut self, current: &HashMap<String, Arc<Automatic>>) {
+        self.0.retain(|name, (old, task)| {
+            let keep = current.get(name).is_some_and(|new| Arc::ptr_eq(old, new));
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        for (name, auto) in current {
+            if let Some(state) = auto.pending.lock().unwrap().take() {
+                let handle = tokio::spawn(renew(name.clone(), state));
+                self.0.insert(name.clone(), (auto.clone(), handle));
+            }
         }
-    });
+    }
+}
+impl Drop for Renewals {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.values() {
+            handle.abort();
+        }
+    }
+}
+
+async fn renew(domain: String, mut state: AcmeState<io::Error>) {
+    while let Some(event) = state.next().await {
+        // Do not log raw ACME responses or key material.
+        let message = match event {
+            Ok(EventOk::CertCacheStore) => "certificate installed",
+            Ok(EventOk::DeployedCachedCert) => "loaded cached certificate",
+            Ok(EventOk::DeployedNewCert | EventOk::AccountCacheStore) => continue,
+            Err(EventError::Order(_)) => "order failed, will retry",
+            Err(EventError::CertCacheStore(_)) => {
+                "cannot validate or persist new certificate, previous certificate retained"
+            }
+            Err(EventError::CertCacheLoad(_) | EventError::CachedCertParse(_)) => {
+                "cannot load cached certificate"
+            }
+            Err(EventError::AccountCacheLoad(_) | EventError::AccountCacheStore(_)) => {
+                "cannot read or write account cache"
+            }
+            Err(EventError::NewCertParse(_)) => "invalid certificate received",
+        };
+        eprintln!("ACME {domain}: {message}");
+    }
 }
 
 #[derive(Clone)]

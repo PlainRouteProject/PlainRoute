@@ -177,6 +177,7 @@ fn invalid_sites_and_unsafe_headers_cannot_replace_the_live_configuration() {
         "request_header X-Real-IP fake",
         "response_header X-One 1\nresponse_header x-one 2",
         "request_header X-Bad: test",
+        "https auto wrong-mail",
         "request_header Connection close",
         "redirect https 200",
         "redirect https:0",

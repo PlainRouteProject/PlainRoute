@@ -104,7 +104,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
     let mut workers = Workers::start(count, config)?;
     let (shutdown, shutdown_rx) = watch::channel(false);
     let mut quic = crate::http3::Server::default();
-    let mut renewals = JoinSet::new();
+    let mut renewals = crate::acme::Renewals::default();
     {
         let config = active.borrow();
         quic.update(
@@ -113,7 +113,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
             active.subscribe(),
             shutdown_rx.clone(),
         )?;
-        crate::acme::update(config.listeners.automatic.as_ref(), &mut renewals);
+        renewals.update(&config.listeners.automatic);
     }
     let mut clients = JoinSet::new();
     let signal = termination_signal();
@@ -158,7 +158,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
                 // Every bind and certificate check succeeded. No TCP accepts
                 // occur between swapping sockets and publishing the routes.
                 listeners = replacement;
-                crate::acme::update(config.listeners.automatic.as_ref(), &mut renewals);
+                renewals.update(&config.listeners.automatic);
                 checks.update(&config.pools);
                 active.send_replace(config);
                 for listener in &listeners {
@@ -175,7 +175,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
     drop(checks);
     drop(changes);
     shutdown.send_replace(true);
-    renewals.abort_all();
+    drop(renewals);
     workers.cleanup().await;
     let limit = active.borrow().shutdown_timeout;
     eprintln!("shutdown started: draining connections for up to {limit:?}");
