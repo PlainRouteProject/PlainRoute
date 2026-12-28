@@ -136,3 +136,41 @@ fn invalid_listener_sni_and_acme_changes_leave_http_running() {
     assert!(!proxy.directory.path().join(".plainroute-acme").exists());
     assert_eq!(get(&mut connect(proxy.port), "/scheme").body, b"http");
 }
+
+#[test]
+fn named_site_redirects_aliases_then_serves_https_with_the_shared_certificate() {
+    let pair =
+        generate_simple_self_signed(vec!["example.test".into(), "alias.test".into()]).unwrap();
+    let p = Proxy::with_files(
+        "listen 127.0.0.1:0 https
+    site example.test alias.test {
+       https cert.pem key.pem
+       response_header X-Site main
+       static site
+    }",
+        |dir| {
+            install(dir, &pair);
+            fs::create_dir(dir.join("site")).unwrap();
+            fs::write(dir.join("site/index.html"), "secure").unwrap();
+        },
+    );
+    let port = p
+        .stdout()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for host in ["example.test", "alias.test"] {
+        let req = format!("GET /?a=2 HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let redirect = send(&mut connect(p.port), &req);
+        assert!(redirect.first_line.contains(" 301 "));
+        assert_eq!(redirect.headers["location"], format!("https://{host}/?a=2"));
+        assert_eq!(redirect.headers["x-site"], "main");
+        let resp = send(&mut https_for(port, &pair, host, true), &req);
+        assert_eq!(resp.body, b"secure");
+    }
+}

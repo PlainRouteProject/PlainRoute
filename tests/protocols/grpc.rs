@@ -190,7 +190,10 @@ async fn grpc_over_alpn_supports_multiplexed_unary_streaming_status_and_cancella
 #[tokio::test]
 async fn h2c_prior_knowledge_routes_by_authority_to_an_http11_backend() {
     let origin = TestServer::start("ok", 200);
-    let proxy = Proxy::start(origin.port, "");
+    let proxy = Proxy::with_routes(&format!(
+        "site example.test {{\nproxy http://127.0.0.1:{}\nresponse_header X-Example api\n}}",
+        origin.port
+    ));
     timeout(Duration::from_secs(8), async {
         let socket = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
         let (mut sender, connection) = client::handshake(socket).await.unwrap();
@@ -204,6 +207,7 @@ async fn h2c_prior_knowledge_routes_by_authority_to_an_http11_backend() {
             let mut response = response.await.unwrap();
             assert_eq!(response.status(), status);
             if status == 200 {
+                assert_eq!(response.headers()["x-example"], "api");
                 message(response.body_mut(), b"http").await;
             }
         }

@@ -167,7 +167,11 @@ impl Origin {
                     "/events" => "text/event-stream; charset=utf-8",
                     _ => "text/plain",
                 };
-                let body = format!("{counter}-{lang}-{}", "x".repeat(2500));
+                let body = if path == "/port" {
+                    request.headers["x-forwarded-port"].clone()
+                } else {
+                    format!("{counter}-{lang}-{}", "x".repeat(2500))
+                };
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{controls}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });
@@ -302,5 +306,91 @@ fn defaults_pass_through_and_malformed_settings_are_rejected() {
             err.contains("line ") && (err.contains("compress") || err.contains("cache")),
             "{err}"
         );
+    }
+}
+
+#[test]
+fn edited_requests_keep_compression_and_skip_shared_proxy_cache() {
+    let origin = Origin::start();
+    let proxy = Proxy::with_routes(&format!(
+        "{SETTINGS}site example.test {{
+        proxy http://127.0.0.1:{}
+        request_header Accept-Language fa
+        response_header X-Site app
+    }}",
+        origin.port
+    ));
+    let gzip = "Accept-Encoding: gzip\r\n";
+    for i in 0..2 {
+        let response = fetch(&proxy, "GET", "/data", gzip);
+        assert_eq!(response.headers["x-site"], "app");
+        assert_eq!(response.headers["content-encoding"], "gzip");
+        assert!(decoded(&response).starts_with(format!("{i}-fa-").as_bytes()));
+    }
+    let offline = super::send(
+        &mut connect(proxy.port),
+        "GET /data HTTP/1.1\r\nHost: example.test\r\nCache-Control: only-if-cached\r\n\r\n",
+    );
+    assert!(offline.first_line.contains(" 504 "));
+    assert_eq!(offline.headers["x-site"], "app");
+}
+
+#[test]
+fn cached_responses_are_scoped_to_the_forwarded_port() {
+    let origin = Origin::start();
+    let proxy = Proxy::with_routes(&format!(
+        "listen 127.0.0.2:0 http\ncache 60s\nsite example.test {{\nproxy http://127.0.0.1:{}\n}}",
+        origin.port
+    ));
+    let other = proxy
+        .stdout()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .strip_prefix("plainroute listening on ")
+        .unwrap()
+        .to_string();
+    let first = fetch(&proxy, "GET", "/port", "");
+    assert!(
+        fetch(&proxy, "GET", "/port", "")
+            .headers
+            .contains_key("age")
+    );
+    let mut client = BufReader::new(TcpStream::connect(&other).unwrap());
+    client
+        .get_mut()
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let second = super::get(&mut client, "/port");
+    assert!(second.first_line.contains(" 200 "));
+    let actual_port = other.parse::<std::net::SocketAddr>().unwrap().port();
+    assert_eq!(first.body, proxy.port.to_string().as_bytes());
+    assert_eq!(second.body, actual_port.to_string().as_bytes());
+}
+
+#[test]
+fn site_headers_apply_content_policy_before_encoding_and_cache_lookup() {
+    let origin = Origin::start();
+    let proxy = Proxy::with_files(
+        &format!(
+            "{SETTINGS}site example.test {{
+        proxy http://127.0.0.1:{}
+        route /docs -> static pages
+        response_header Cache-Control no-store, no-transform
+    }}",
+            origin.port
+        ),
+        |dir| {
+            fs::create_dir(dir.join("pages")).unwrap();
+            fs::write(dir.join("pages/index.html"), "data".repeat(300)).unwrap();
+        },
+    );
+    for path in ["/data", "/docs/"] {
+        for _ in 0..2 {
+            let response = fetch(&proxy, "GET", path, "Accept-Encoding: gzip\r\n");
+            assert_eq!(response.headers["cache-control"], "no-store, no-transform");
+            assert!(!response.headers.contains_key("content-encoding"));
+            assert!(!response.headers.contains_key("age"));
+        }
     }
 }

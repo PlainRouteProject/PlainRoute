@@ -81,7 +81,7 @@ impl Metrics {
 
     pub async fn serve(&self, config: &Config, session: &mut Session) -> Result<()> {
         if !matches!(session.req_header().method.as_str(), "GET" | "HEAD") {
-            return session.respond_error(405).await;
+            return crate::headers::error(session, 405).await;
         }
         let head = session.req_header().method == "HEAD";
         let body = self.render(config);

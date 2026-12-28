@@ -153,7 +153,7 @@ pub async fn upgrade(
         .path_and_query()
         .map_or("/", |s| s.as_str());
     if !uri.starts_with('/') || uri.contains('\\') {
-        return session.respond_error(400).await;
+        return crate::headers::error(session, 400).await;
     }
     let mut response = ResponseHeader::build(status, Some(2))?;
     response.insert_header("Location", format!("{origin}{uri}"))?;
@@ -173,7 +173,7 @@ pub async fn apply(rules: &[Rule], session: &mut Session, https: bool) -> Result
     };
     let to = rule.destination(uri.path(), uri.query());
     if to.starts_with("//") || to.contains('\\') {
-        session.respond_error(400).await?;
+        crate::headers::error(session, 400).await?;
         return Ok(true);
     }
     if let Some(status) = rule.status {

@@ -146,6 +146,7 @@ pub(super) struct FileVersion {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     https: bool,
+    local_port: Option<u16>,
     version: Version,
     host: Vec<u8>,
     uri: Vec<u8>,
@@ -154,7 +155,12 @@ pub(super) struct Key {
 }
 
 impl Key {
-    pub(super) fn new(req: &RequestHeader, https: bool, file: Option<FileVersion>) -> Option<Self> {
+    pub(super) fn new(
+        req: &RequestHeader,
+        https: bool,
+        local_port: Option<u16>,
+        file: Option<FileVersion>,
+    ) -> Option<Self> {
         let headers = &req.headers;
         // Use the effective wire target including the query. A display-form
         // URI may lose information from an absolute or non-UTF8 target.
@@ -172,6 +178,7 @@ impl Key {
             .or_else(|| req.uri.authority().map(|a| a.as_str().as_bytes()))?;
         Some(Self {
             https,
+            local_port,
             version: req.version,
             host: host.to_vec(),
             uri: uri.to_vec(),
@@ -435,7 +442,7 @@ mod tests {
     fn key(i: usize) -> Key {
         let mut req = RequestHeader::build("GET", format!("/{i}").as_bytes(), None).unwrap();
         req.insert_header("Host", "example.test").unwrap();
-        Key::new(&req, false, None).unwrap()
+        Key::new(&req, false, None, None).unwrap()
     }
 
     #[test]

@@ -118,7 +118,7 @@ impl Exchange {
             if !session.as_downstream_mut().is_body_empty() {
                 session.as_downstream_mut().set_keepalive(None);
             }
-            session.respond_error(504).await?;
+            crate::headers::error(session, 504).await?;
             return Ok(true);
         }
         Ok(false)
@@ -160,12 +160,18 @@ impl Exchange {
             return Ok(false);
         }
         let head = req.method == "HEAD";
-        let negotiation = Negotiation::new(&req.headers, req.version, head, &config.choices);
+        let (allow_cache, compress) = crate::headers::content_filters(session, local);
+        let negotiation = if compress {
+            Negotiation::new(&req.headers, req.version, head, &config.choices)
+        } else {
+            Negotiation::default()
+        };
         let mut miss = None;
         if !head
+            && allow_cache
             && (!local || file.is_some())
             && let Some(cache) = &config.cache
-            && let Some(key) = Key::new(req, https, file)
+            && let Some(key) = Key::new(req, https, crate::headers::local_port(session), file)
         {
             let bypass = req.headers.contains_key("pragma")
                 || req

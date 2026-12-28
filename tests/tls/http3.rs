@@ -15,7 +15,7 @@ async fn exercise() {
     let backend = TestServer::start("over quic", 200);
     let proxy = Proxy::with_files(
         &format!(
-            "{TLS}\nhttp3 on\ncache 60s\nallow 127.0.0.1\nlimit body 4B\nrewrite /old -> /api\nroute example.test /api -> http://127.0.0.1:{}\nroute example.test /files -> static site",
+            "{TLS}\nhttp3 on\ncache 60s\nallow 127.0.0.1\nlimit body 2B\nsite example.test {{\n ip ipv4\n response_header X-Site quic\n limit body 4B\n rewrite /old -> /api\n route /api -> http://127.0.0.1:{}\n route /files -> static site\n}}",
             backend.port
         ),
         |dir| {
@@ -82,6 +82,7 @@ async fn exercise() {
             .await
             .unwrap_or_else(|e| panic!("{e}: {}", proxy.stderr()));
         assert_eq!(response.status(), status, "{path}: {}", proxy.stderr());
+        assert_eq!(response.headers()["x-site"], "quic");
         let mut data = Vec::new();
         while let Some(mut buf) = stream.recv_data().await.unwrap() {
             data.extend_from_slice(&buf.copy_to_bytes(buf.remaining()));

@@ -1,6 +1,10 @@
 //! Parse one site once. Aliases share the same settings and policies.
 use super::parse_duration;
-use crate::{listeners, rules::Rule};
+use crate::{
+    headers::{Headers, Host},
+    listeners,
+    rules::Rule,
+};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -11,6 +15,7 @@ pub struct Site {
     pub write: Option<Duration>,
     // None inherits the global limit. Some(None) explicitly removes it.
     pub body: Option<Option<usize>>,
+    pub headers: Headers,
     pub rules: Vec<Rule>,
     pub redirect: Option<(u16, Option<u16>)>,
     pub http_only: bool,
@@ -158,6 +163,20 @@ pub fn parse<'a>(
                 site.redirect = Some((code, port));
             }
             ["redirect" | "rewrite", ..] => site.rules.push(Rule::parse(&p).map_err(err)?),
+            ["preserve_host", mode] => {
+                once("preserve_host")?;
+                site.headers.preserve = match *mode {
+                    "on" => Host::Authority,
+                    "name" if !wildcard => Host::Name,
+                    "off" => Host::Upstream,
+                    _ => {
+                        return Err(err(
+                            "expected preserve_host on, off or name (named site only)",
+                        ));
+                    }
+                };
+            }
+            ["request_header" | "response_header", ..] => site.headers.parse(&p).map_err(err)?,
             _ => return Err(err(&format!("invalid site directive '{}'", p[0]))),
         }
     }

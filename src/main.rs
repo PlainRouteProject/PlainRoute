@@ -3,6 +3,7 @@ mod acme;
 mod config;
 mod content;
 mod control;
+mod headers;
 mod http3;
 mod listeners;
 mod metrics;
@@ -30,14 +31,6 @@ use tokio::sync::watch;
 
 struct Plainroute {
     config: watch::Receiver<Arc<Config>>,
-}
-
-fn authority(req: &RequestHeader) -> &str {
-    req.headers
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .or_else(|| req.uri.authority().map(|a| a.as_str()))
-        .unwrap_or("")
 }
 
 struct RequestContext {
@@ -70,7 +63,9 @@ impl ProxyHttp for Plainroute {
     type CTX = RequestContext;
 
     // Compression is negotiated by the content filters below.
-    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
+    fn init_downstream_modules(&self, modules: &mut pingora::modules::http::HttpModules) {
+        modules.add_module(Box::new(headers::Builder));
+    }
 
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
@@ -124,7 +119,7 @@ impl ProxyHttp for Plainroute {
                 .requires_tls(session.server_addr().and_then(|a| a.as_inet()))
         {
             session.as_downstream_mut().set_keepalive(None);
-            session.respond_error(400).await?;
+            crate::headers::error(session, 400).await?;
             return Ok(true);
         }
         let req = session.req_header();
@@ -134,12 +129,12 @@ impl ProxyHttp for Plainroute {
                 .as_bytes()
                 .eq_ignore_ascii_case(authority.as_str().as_bytes())
         {
-            session.respond_error(400).await?;
+            crate::headers::error(session, 400).await?;
             return Ok(true);
         }
         let mut matched = None;
         if !ctx.config.sites.is_empty() {
-            let input = authority(req);
+            let input = headers::authority(req);
             let host = match input.parse::<http::uri::Authority>() {
                 Ok(a)
                     if !input.contains('@')
@@ -149,17 +144,18 @@ impl ProxyHttp for Plainroute {
                     a
                 }
                 _ => {
-                    session.respond_error(400).await?;
+                    crate::headers::error(session, 400).await?;
                     return Ok(true);
                 }
             };
             let name = host.host().strip_suffix('.').unwrap_or(host.host());
             if name.is_empty() || name.ends_with('.') {
-                session.respond_error(400).await?;
+                crate::headers::error(session, 400).await?;
                 return Ok(true);
             }
             if let Some((canonical, site)) = ctx.config.site(name) {
                 ctx.site = Some(site.clone());
+                site.headers.install(session);
                 if !site.allows(
                     session
                         .server_addr()
@@ -167,7 +163,7 @@ impl ProxyHttp for Plainroute {
                         .map(|a| a.ip()),
                     ctx.https,
                 ) {
-                    session.respond_error(404).await?;
+                    crate::headers::error(session, 404).await?;
                     return Ok(true);
                 }
                 matched = Some(canonical);
@@ -175,7 +171,7 @@ impl ProxyHttp for Plainroute {
         }
         if let Some(status) = ctx.config.policy.reject(session, ctx.body_limit()) {
             session.as_downstream_mut().set_keepalive(None);
-            session.respond_error(status).await?;
+            crate::headers::error(session, status).await?;
             return Ok(true);
         }
         if !ctx.https
@@ -193,10 +189,10 @@ impl ProxyHttp for Plainroute {
             ctx.config.metrics.serve(&ctx.config, session).await?;
             return Ok(true);
         }
-        let host = matched.unwrap_or_else(|| authority(session.req_header()));
+        let host = matched.unwrap_or_else(|| headers::authority(session.req_header()));
         let path = session.req_header().uri.path();
         let Some(index) = ctx.config.find_route(host, path) else {
-            session.respond_error(404).await?;
+            crate::headers::error(session, 404).await?;
             return Ok(true);
         };
         let route = &ctx.config.routes[index];
@@ -219,7 +215,7 @@ impl ProxyHttp for Plainroute {
             }
         }
         if ctx.upstream.is_none() {
-            session.respond_error(503).await?;
+            crate::headers::error(session, 503).await?;
             return Ok(true);
         }
         Ok(false)
@@ -260,6 +256,9 @@ impl ProxyHttp for Plainroute {
             "X-Forwarded-Proto",
             if ctx.https { "https" } else { "http" },
         )?;
+        if let Some(site) = &ctx.site {
+            site.headers.upstream(upstream_request, session)?;
+        }
         Ok(())
     }
 
@@ -345,7 +344,7 @@ impl ProxyHttp for Plainroute {
         }
         let status = proxy_error_status(error);
         if status != 0
-            && let Err(write_error) = session.respond_error(status).await
+            && let Err(write_error) = crate::headers::error(session, status).await
         {
             eprintln!("plainroute: failed to send error response: {write_error}");
         }
