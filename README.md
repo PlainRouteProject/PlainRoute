@@ -18,6 +18,22 @@ The timeout directives are optional and accept positive values in milliseconds (
 
 Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection.
 
+## Multiple sites in v0.2.0
+
+Group aliases and their policies in a `site` block. This example uses a PEM pair covering both names. Plainroute listens on IPv4 ports 80 and 443 and redirects HTTP requests to the matching HTTPS name.
+
+```text
+site app.example.com www.example.com {
+    https certs/chain.pem certs/key.pem
+    proxy http://127.0.0.1:3000
+    preserve_host name
+    limit body 64MiB
+    timeout read 120s
+}
+```
+
+For a local example without certificates, run `plainroute run plainroute.sites.conf` and try `curl -H "Host: docs.test" http://127.0.0.1:8080/`. See the [multi-site guide](docs/sites.md) for automatic certificates, header edits, per-site logs and IPv6.
+
 ## Try it with Docker
 
 Run the bundled site on [http://127.0.0.1:8080](http://127.0.0.1:8080/) without installing Rust or starting a backend.
@@ -30,6 +46,7 @@ Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plain
 
 ## Configuration guides
 
+- [Site blocks, aliases and service-specific policies](docs/sites.md)
 - [Limits, IP access rules, redirects, rewrites and Prometheus](docs/policy.md)
 - [Compression and shared caching](docs/content.md)
 - [Multiple listeners, SNI, HTTP/3 and automatic HTTPS](docs/listeners.md)

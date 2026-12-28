@@ -1,6 +1,6 @@
 # Traffic rules and monitoring
 
-All directives below are optional. They apply to all listeners and hosts in one process. This example serves a private application.
+All directives below are optional. Top-level settings apply across listeners. A [site](sites.md) can override the body limit and path rules. This example serves a private application.
 
 ```text
 listen 127.0.0.1:8080
@@ -29,7 +29,7 @@ route * /v2 -> http://127.0.0.1:3000
 
 Plainroute applies IP and rate limits before path rules. The longest matching prefix wins at a path boundary. A rewrite runs once before the metrics lookup and route selection. A redirect returns a Location header. Both preserve the suffix and query string. For example, `/v1/cart?id=4` above reaches the upstream as `/v2/cart?id=4`.
 
-Redirect codes are 301, 302, 303, 307 and 308 (default). Use an explicit HTTPS URL for plaintext-to-HTTPS redirects, for example `redirect / -> https://www.example.com`. These redirects skip secure requests. Local targets begin with a single slash. Validation rejects duplicate sources and cycles through configured prefixes. Check redirects made by your application separately.
+Redirect codes are 301, 302, 303, 307 and 308 (default). Use `redirect https` in a named site to preserve its name and aliases. For a fixed destination use an explicit HTTPS URL, for example `redirect / -> https://www.example.com`. These redirects skip secure requests. Local targets begin with a single slash. Validation rejects duplicate sources and cycles through configured prefixes. Check redirects made by your application separately.
 
 ## Prometheus
 

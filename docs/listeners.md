@@ -17,6 +17,8 @@ route api.example.com / -> http://127.0.0.1:3000
 - Addresses use an IP literal and port. Use brackets around IPv6 addresses,
   such as `listen [::1]:8443 https`. Port `0` asks the OS for a free port.
   Startup prints the actual address for each listener in configuration order.
+  IPv6 sockets accept IPv6 only. Add an IPv4 listener on the same port for
+  dual-stack service. This applies to both TCP and HTTP/3 over UDP.
 - A plain `listen 127.0.0.1:8080` retains the single-listener syntax.
   It uses HTTPS when certificates are configured and no other listener
   explicitly specifies `https`. Otherwise it uses HTTP. Specify both
@@ -61,9 +63,11 @@ Plaintext keep-alives cannot continue over a port converted to HTTPS.
 
 ## Automatic HTTPS with Let's Encrypt
 
-Plainroute supports one automatically renewed default certificate. Additional
-names can use file-based `sni` entries. To test issuance, replace the domain
-and contact email in this example with your own.
+Use [site blocks](sites.md) with `https auto staging` for independent
+orders and renewals per domain and alias. The top-level `tls auto` syntax
+below configures one default certificate. Both forms can coexist with
+file-based SNI for other names. Each name may have only one certificate
+source. Replace the domain and contact email with your own before testing.
 
 ```text
 listen 0.0.0.0:443 https

@@ -48,3 +48,15 @@ These are local Linux release builds on an i5-12450HX. The driver, proxy and sin
 | 20 | [WebSocket and gRPC](docs/upstreams.md) | Upgrade, text, binary, close, unary and streaming RPCs, trailers, status and cancellation |
 | 21 | [Docker and systemd](deploy/README.md) | Lifecycle checks in [test-image.sh](scripts/test-image.sh) and [test-systemd.sh](scripts/test-systemd.sh) |
 | 22 | [GitHub Actions and releases](docs/releases.md) | Linux and Windows checks, archive verification, SHA-256 checksums, GitHub Releases, versioned Docker Hub images, verified `latest` and [Docker Hub page](docs/docker-hub.md) sync |
+
+## v0.2.0 — Multi-site deployments (implemented)
+
+| Phase | Scope | Acceptance criteria |
+| --- | --- | --- |
+| 23 | Site blocks and aliases | Per-site routing, request body limits and upstream timeouts, with compatible global defaults |
+| 24 | Request and response headers | Preserve the public host, generate forwarding headers and set or remove application headers |
+| 25 | HTTP redirects and address families | Redirect known hosts to their own HTTPS origin, preserve path and query, select IPv4 and IPv6 independently |
+| 26 | Multiple automatic certificates | Issue and renew independent certificates with SNI, isolated state, reload and offline challenge tests |
+| 27 | Service logs and migration verification | Per-site access and error logs and isolated compatibility checks against a multi-service Nginx configuration |
+
+See the [multi-site guide](docs/sites.md) for configuration and rollout checks.
