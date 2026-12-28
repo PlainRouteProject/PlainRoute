@@ -47,4 +47,4 @@ These are local Linux release builds on an i5-12450HX. The driver, proxy and sin
 | 19 | [HTTP/2 and HTTP/3](docs/listeners.md) | Multiplexed HTTP/2 on both hops, QUIC requests and UDP fallback |
 | 20 | [WebSocket and gRPC](docs/upstreams.md) | Upgrade, text, binary, close, unary and streaming RPCs, trailers, status and cancellation |
 | 21 | [Docker and systemd](deploy/README.md) | Lifecycle checks in [test-image.sh](scripts/test-image.sh) and [test-systemd.sh](scripts/test-systemd.sh) |
-| 22 | [GitHub Actions and releases](docs/releases.md) | Linux and Windows checks, archive verification, SHA-256 checksums, versioned GitHub Releases and Docker Hub images |
+| 22 | [GitHub Actions and releases](docs/releases.md) | Linux and Windows checks, archive verification, SHA-256 checksums, GitHub Releases, versioned Docker Hub images, verified `latest` and [Docker Hub page](docs/docker-hub.md) sync |

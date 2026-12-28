@@ -5,7 +5,7 @@ The [workflow](../.github/workflows/ci.yml) runs for branch pushes, pull request
 1. Ubuntu and Windows runners install the pinned Rust toolchain, check formatting, run Clippy with warnings denied, execute unit and integration tests and build optimized x86-64 binaries using Cargo.lock.
 2. Linux checks the real systemd service on the disposable VM. It packages the tested binary and CA bundle into the runtime image, verifies its lifecycle and saves that same image. Windows extracts the ZIP and validates the sample configuration with the packaged executable.
 3. A separate job verifies both archives, tests the extracted Linux binary and generates `SHA256SUMS`. The `release-files` and `docker-image` artifacts are retained for seven days.
-4. Only a pushed stable version tag of the form `vMAJOR.MINOR.PATCH` can publish after all checks pass. A manual run never publishes. Version tags bypass the build cache. GitHub write access is limited to the release job. A separate job publishes the tested image to Docker Hub.
+4. Only a pushed stable version tag of the form `vMAJOR.MINOR.PATCH` can publish after all checks pass. A manual run of this build workflow never publishes a release. Version tags bypass the build cache. GitHub write access is limited to the release job. A separate job publishes the tested image to Docker Hub.
 
 ## Publishing
 
@@ -18,9 +18,18 @@ git push origin refs/tags/v1.2.3
 
 The [GitHub Release](https://github.com/PlainRouteProject/PlainRoute/releases) job uses the repository's built-in token and refuses to overwrite an existing release. Restrict creation and updates of version tags to trusted maintainers.
 
-The Docker Hub job needs a repository Actions secret named `DOCKERHUB_TOKEN` with write access to [miladsade96/plainroute](https://hub.docker.com/r/miladsade96/plainroute). Use a Docker Hub access token for `miladsade96`. The job pushes the exact version tag, pulls it back, compares the image ID with the tested image and checks the bundled configuration. It leaves `latest` unchanged.
+The Docker Hub job needs a repository Actions secret named `DOCKERHUB_TOKEN` with write access to [miladsade96/plainroute](https://hub.docker.com/r/miladsade96/plainroute). Use a Docker Hub access token for `miladsade96`. The job pushes the exact version tag, pulls it back, compares the image ID with the tested image and checks the bundled configuration.
 
 The release and image jobs run independently after both platforms and the checksums pass. If one fails, fix the cause and rerun only failed jobs in GitHub Actions while the artifacts are available. Keep the existing Git tag.
+
+## Docker Hub tags and project page
+
+The [Docker Hub workflow](../.github/workflows/docker-hub.yml) has two independent jobs.
+
+- **Publish and verify latest** runs after both the GitHub Release and the versioned Docker image succeed. It compares published stable versions numerically and skips older releases, drafts and prereleases. It checks the source revision, copies the version's manifest by digest to `latest`, verifies the registry digest, pulls the result and runs `check`. Promotions run one at a time.
+- **Update the Docker Hub project page** runs when [docs/docker-hub.md](docker-hub.md) changes on `main`. The first paragraph below the heading supplies the short description (one line, at most 100 characters). The complete Markdown file supplies the overview. The job updates only these fields and reads them back for verification. The Docker Hub token needs permission to edit the repository description.
+
+To retry either operation, open [Actions → Docker Hub](https://github.com/PlainRouteProject/PlainRoute/actions/workflows/docker-hub.yml), choose **Run workflow** on `main` and select `latest` or `overview`. The `latest` target uses the highest published stable release, so its versioned image must already exist. Neither operation creates a release, rebuilds an image or moves a version tag.
 
 ## Installing a release
 
@@ -34,4 +43,4 @@ cd plainroute-release
 ./plainroute check plainroute.static.conf
 ```
 
-On Windows, compare `Get-FileHash .\plainroute-windows-x86_64.zip -Algorithm SHA256` with the corresponding line in `SHA256SUMS`, extract the ZIP, then run `.\plainroute.exe check plainroute.static.conf`. Linux binaries target Ubuntu 24.04 or compatible glibc systems. For containers, pull `miladsade96/plainroute:v1.2.3` with the desired published tag. See [deployment instructions](../deploy/README.md) for running the service, mounting certificates and rolling back.
+On Windows, compare `Get-FileHash .\plainroute-windows-x86_64.zip -Algorithm SHA256` with the corresponding line in `SHA256SUMS`, extract the ZIP, then run `.\plainroute.exe check plainroute.static.conf`. Linux binaries target Ubuntu 24.04 or compatible glibc systems. For containers, pull `miladsade96/plainroute:latest` to try the newest stable build or pin an existing tag such as `miladsade96/plainroute:v0.1.0`. See [deployment instructions](../deploy/README.md) for running the service, mounting certificates and rolling back.
