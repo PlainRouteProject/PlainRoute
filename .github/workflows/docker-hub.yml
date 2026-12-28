@@ -5,6 +5,8 @@ on:
     secrets:
       DOCKERHUB_TOKEN:
         required: true
+      DOCKERHUB_DESCRIPTION_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       target:
@@ -92,5 +94,5 @@ jobs:
           persist-credentials: false
       - name: Sync the description and overview
         env:
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_DESCRIPTION_TOKEN: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN }}
         run: python3 scripts/sync-docker-hub.py
