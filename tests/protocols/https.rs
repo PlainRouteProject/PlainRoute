@@ -33,7 +33,7 @@ fn https_upstream_and_probes_verify_both_certificate_and_server_name() {
 
     // Replacing a CA must invalidate readiness and authenticated connections.
     fs::write(
-        proxy.directory.join("cert.pem"),
+        proxy.directory.path().join("cert.pem"),
         generate_simple_self_signed(vec!["origin.test".into()])
             .unwrap()
             .cert
@@ -48,7 +48,7 @@ fn https_upstream_and_probes_verify_both_certificate_and_server_name() {
             .contains(" 503 ")
     );
 
-    fs::write(proxy.directory.join("cert.pem"), identity.cert.pem()).unwrap();
+    fs::write(proxy.directory.path().join("cert.pem"), identity.cert.pem()).unwrap();
     for (count, options) in ["sni wrong.test ca cert.pem", "sni origin.test"]
         .iter()
         .enumerate()
@@ -86,7 +86,7 @@ fn malformed_ca_rejects_configuration_before_a_connection_is_attempted() {
         "",
         "-----BEGIN CERTIFICATE-----\nYWJjZA==\n-----END CERTIFICATE-----\n",
     ] {
-        fs::write(proxy.directory.join("cert.pem"), data).unwrap();
+        fs::write(proxy.directory.path().join("cert.pem"), data).unwrap();
         let err = proxy.control("check", false);
         assert!(
             err.contains("line 2") && err.contains("upstream CA"),

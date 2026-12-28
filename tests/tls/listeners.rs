@@ -90,7 +90,7 @@ fn sni_rotates_only_one_cert_and_uses_default_for_unknown_or_missing_names() {
     };
     verify(&named);
     let new = identity();
-    install_named(&proxy.directory, &new);
+    install_named(proxy.directory.path(), &new);
     proxy.control("reload", true);
     verify(&new);
     proxy.rewrite(0, &config);
@@ -106,7 +106,7 @@ fn sni_rotates_only_one_cert_and_uses_default_for_unknown_or_missing_names() {
 fn invalid_listener_sni_and_acme_changes_leave_http_running() {
     let server = TestServer::start("ok", 200);
     let proxy = Proxy::start(server.port, "");
-    install(&proxy.directory, &identity());
+    install(proxy.directory.path(), &identity());
     let route = format!("route example.test / -> http://127.0.0.1:{}", server.port);
     for (invalid, expected) in [
         (
@@ -133,6 +133,6 @@ fn invalid_listener_sni_and_acme_changes_leave_http_running() {
         &format!("tls auto example.org admin@example.org staging\n{route}"),
     );
     proxy.control("check", true);
-    assert!(!proxy.directory.join(".plainroute-acme").exists());
+    assert!(!proxy.directory.path().join(".plainroute-acme").exists());
     assert_eq!(get(&mut connect(proxy.port), "/scheme").body, b"http");
 }

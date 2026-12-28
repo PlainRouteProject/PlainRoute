@@ -2,9 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,11 +14,9 @@ mod protocols;
 mod static_files;
 mod tls;
 
-static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
-
 struct Proxy {
     child: Child,
-    directory: PathBuf,
+    directory: tempfile::TempDir,
     port: u16,
 }
 
@@ -35,21 +32,21 @@ impl Proxy {
     }
 
     fn with_files(routes: &str, setup: impl FnOnce(&std::path::Path)) -> Self {
-        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let directory =
-            std::env::temp_dir().join(format!("plainroute-test-{}-{id}", std::process::id()));
-        fs::create_dir(&directory).unwrap();
-        setup(&directory);
-        let config = directory.join("plainroute.conf");
+        let directory = tempfile::Builder::new()
+            .prefix("plainroute-test-")
+            .tempdir()
+            .unwrap();
+        setup(directory.path());
+        let config = directory.path().join("plainroute.conf");
         fs::write(&config, format!("listen 127.0.0.1:0\n{routes}")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_plainroute"))
             .arg("run")
             .arg(&config)
             .stdout(Stdio::from(
-                File::create(directory.join("stdout.log")).unwrap(),
+                File::create(directory.path().join("stdout.log")).unwrap(),
             ))
             .stderr(Stdio::from(
-                File::create(directory.join("stderr.log")).unwrap(),
+                File::create(directory.path().join("stderr.log")).unwrap(),
             ))
             .spawn()
             .unwrap();
@@ -79,16 +76,16 @@ impl Proxy {
     }
 
     fn stdout(&self) -> String {
-        fs::read_to_string(self.directory.join("stdout.log")).unwrap()
+        fs::read_to_string(self.directory.path().join("stdout.log")).unwrap()
     }
 
     fn stderr(&self) -> String {
-        fs::read_to_string(self.directory.join("stderr.log")).unwrap()
+        fs::read_to_string(self.directory.path().join("stderr.log")).unwrap()
     }
 
     fn rewrite(&self, port: u16, routes: &str) {
         fs::write(
-            self.directory.join("plainroute.conf"),
+            self.directory.path().join("plainroute.conf"),
             format!("listen 127.0.0.1:{port}\n{routes}\n"),
         )
         .unwrap();
@@ -96,7 +93,7 @@ impl Proxy {
 
     fn control(&self, command: &str, success: bool) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_plainroute"))
-            .current_dir(&self.directory)
+            .current_dir(self.directory.path())
             .arg(command)
             .output()
             .unwrap();
@@ -138,17 +135,6 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(self.directory.join("site"));
-        for name in [
-            "plainroute.conf",
-            "stdout.log",
-            "stderr.log",
-            "cert.pem",
-            "key.pem",
-        ] {
-            let _ = fs::remove_file(self.directory.join(name));
-        }
-        let _ = fs::remove_dir(&self.directory);
     }
 }
 

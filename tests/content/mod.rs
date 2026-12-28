@@ -90,7 +90,7 @@ fn compression_negotiates_and_cached_files_follow_edits() {
     let head = fetch(&proxy, "HEAD", "/", "Accept-Encoding: gzip\r\n");
     assert_eq!(head.headers["content-encoding"], "gzip");
     assert!(head.body.is_empty());
-    fs::write(proxy.directory.join("site/index.html"), "updated").unwrap();
+    fs::write(proxy.directory.path().join("site/index.html"), "updated").unwrap();
     assert_eq!(
         fetch(&proxy, "GET", "/", "Accept-Encoding: gzip, br\r\n").body,
         b"updated"

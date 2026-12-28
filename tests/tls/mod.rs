@@ -114,7 +114,11 @@ fn reload_rotates_certificate_only_after_validation() {
     let mut established = https(proxy.port, &original);
     assert_eq!(get(&mut established, "/").body, b"ok");
 
-    fs::write(proxy.directory.join("cert.pem"), replacement.cert.pem()).unwrap();
+    fs::write(
+        proxy.directory.path().join("cert.pem"),
+        replacement.cert.pem(),
+    )
+    .unwrap();
     for command in ["check", "reload"] {
         let error = proxy.control(command, false);
         assert!(error.contains("line 2") && error.contains("TLS"), "{error}");
@@ -122,7 +126,7 @@ fn reload_rotates_certificate_only_after_validation() {
     }
     assert_eq!(get(&mut https(proxy.port, &original), "/").body, b"ok");
 
-    install(&proxy.directory, &replacement);
+    install(proxy.directory.path(), &replacement);
     proxy.control("reload", true);
     assert_eq!(get(&mut https(proxy.port, &replacement), "/").body, b"ok");
     assert_eq!(get(&mut established, "/scheme").body, b"https");
@@ -143,12 +147,12 @@ fn bad_tls_files_and_directives_keep_http_running() {
         let error = proxy.control("reload", false);
         assert!(error.contains(expected), "{error}");
     }
-    fs::write(proxy.directory.join("cert.pem"), "invalid").unwrap();
+    fs::write(proxy.directory.path().join("cert.pem"), "invalid").unwrap();
     assert!(proxy.control("check", false).contains("cert.pem"));
     let pair = identity();
-    fs::write(proxy.directory.join("cert.pem"), pair.cert.pem()).unwrap();
+    fs::write(proxy.directory.path().join("cert.pem"), pair.cert.pem()).unwrap();
     assert!(proxy.control("check", false).contains("key.pem"));
-    fs::write(proxy.directory.join("key.pem"), "invalid").unwrap();
+    fs::write(proxy.directory.path().join("key.pem"), "invalid").unwrap();
     assert!(proxy.control("reload", false).contains("key.pem"));
     assert_eq!(get(&mut connect(proxy.port), "/scheme").body, b"http");
 }
@@ -161,7 +165,7 @@ fn reload_switches_transport_on_the_same_port() {
     let mut http_client = connect(proxy.port);
     assert_eq!(get(&mut http_client, "/scheme").body, b"http");
     let route = format!("route example.test / -> http://127.0.0.1:{}", server.port);
-    install(&proxy.directory, &pair);
+    install(proxy.directory.path(), &pair);
     proxy.rewrite(0, &format!("{TLS}\n{route}"));
     proxy.control("reload", true);
     assert!(
