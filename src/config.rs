@@ -3,9 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod sites;
 mod upstreams;
 use crate::pool::Pool;
 use crate::static_files::Site;
+pub use sites::Site as VirtualHost;
 #[cfg(test)]
 use upstreams::parse_health;
 use upstreams::{parse_pool, parse_upstream};
@@ -23,6 +25,7 @@ pub struct Config {
     pub auto_reload: bool,
     pub shutdown_timeout: Duration,
     pub routes: Vec<Route>,
+    pub sites: HashMap<String, Arc<VirtualHost>>,
     pub pools: HashMap<String, Arc<Pool>>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
@@ -50,6 +53,9 @@ impl Config {
 
     pub fn load(input: &str, path: &Path, previous: Option<&Self>) -> Result<Self, String> {
         let mut listeners = crate::listeners::Builder::default();
+        let mut sites = HashMap::new();
+        let mut site_settings = Vec::new();
+        let mut certificates = Vec::new();
         let mut http3 = None;
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
@@ -61,6 +67,7 @@ impl Config {
         let mut shutdown_timeout = Duration::from_secs(30);
         let mut pools = HashMap::new();
         let mut pending = Vec::new();
+        let mut route_hosts = HashSet::new();
         let mut seen = HashSet::new();
         let mut seen_timeouts = HashSet::new();
         let mut connect_timeout = Duration::from_secs(5);
@@ -74,6 +81,30 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["site", names @ .., "{"] => {
+                    let block = sites::parse(names, line_number, &mut lines)?;
+                    let settings = site_settings.len();
+                    site_settings.push((line_number, block.site));
+                    for name in block.names {
+                        let key = name.to_ascii_lowercase();
+                        if sites.insert(key.clone(), settings).is_some()
+                            || route_hosts.contains(&key)
+                        {
+                            return Err(format!(
+                                "line {line_number}: duplicate site or conflicting route for {name}"
+                            ));
+                        }
+                        if let Some((line, args)) = &block.https {
+                            certificates.push((*line, name, args.clone()));
+                        }
+                        for (line, path, target) in &block.routes {
+                            if !seen.insert((key.clone(), *path)) {
+                                return Err(format!("line {line}: duplicate route"));
+                            }
+                            pending.push((*line, name, *path, target.clone()));
+                        }
+                    }
+                }
                 ["workers", args @ ..] => {
                     if workers.is_some() {
                         return Err(format!("line {line_number}: duplicate workers directive"));
@@ -160,7 +191,14 @@ impl Config {
                             "line {line_number}: expected a /path without a query"
                         ));
                     }
-                    let key = (host.to_ascii_lowercase(), *path_prefix);
+                    let name = host.to_ascii_lowercase();
+                    route_hosts.insert(name.clone());
+                    if sites.contains_key(&name) {
+                        return Err(format!(
+                            "line {line_number}: put routes for {host} inside its site"
+                        ));
+                    }
+                    let key = (name, *path_prefix);
                     if !seen.insert(key) {
                         return Err(format!("line {line_number}: duplicate route"));
                     }
@@ -175,6 +213,17 @@ impl Config {
             }
         }
 
+        for (line, name, args) in certificates {
+            match args.as_slice() {
+                [cert, key] if *cert != "auto" => {
+                    listeners.parse(line, &["sni", name, cert, key])?
+                }
+                _ => return Err(format!("line {line}: expected https <chain.pem> <key.pem>")),
+            }
+        }
+        if !sites.is_empty() {
+            listeners.site_defaults();
+        }
         let listeners = listeners.build(dir, previous.map(|c| &c.listeners))?;
         let http3 = http3.unwrap_or(false);
         if http3 && listeners.tls.is_none() {
@@ -182,6 +231,16 @@ impl Config {
         }
         policy.inherit(previous.map(|c| &c.policy));
         crate::rules::validate(&rules)?;
+        let mut shared = Vec::with_capacity(site_settings.len());
+        for (line, mut site) in site_settings {
+            crate::rules::inherit(&mut site.rules, &rules)
+                .map_err(|e| format!("line {line}: {e}"))?;
+            shared.push(Arc::new(site));
+        }
+        let sites = sites
+            .into_iter()
+            .map(|(name, index)| (name, shared[index].clone()))
+            .collect();
         let metrics = previous.map(|c| c.metrics.clone()).unwrap_or_default();
         let workers = workers.flatten();
         if previous.is_some_and(|old| old.workers != workers) {
@@ -202,6 +261,7 @@ impl Config {
         }
         Ok(Self {
             listeners,
+            sites,
             workers,
             http3,
             policy,
@@ -219,13 +279,33 @@ impl Config {
         })
     }
 
+    pub fn site(&self, host: &str) -> Option<(&str, &Arc<VirtualHost>)> {
+        if self.sites.is_empty() {
+            return None;
+        }
+        let key = host.to_ascii_lowercase();
+        let entry = self.sites.get_key_value(&key).or_else(|| {
+            if self.routes.iter().any(|r| r.host == key && r.host != "*") {
+                None
+            } else {
+                self.sites.get_key_value("*")
+            }
+        })?;
+        Some((entry.0, entry.1))
+    }
+
     pub fn find_route(&self, host: &str, path: &str) -> Option<usize> {
         let host = host.split(':').next().unwrap_or(host);
+        // A wildcard site is a separate virtual host. Never fall through to
+        // its routes after selecting a named legacy route or another site.
+        let named = !self.sites.is_empty()
+            && (self.sites.contains_key(&host.to_ascii_lowercase())
+                || (host != "*" && self.sites.contains_key("*")));
         self.routes
             .iter()
             .enumerate()
             .filter(|(_, route)| {
-                (route.host == "*" || route.host.eq_ignore_ascii_case(host))
+                ((route.host == "*" && !named) || route.host.eq_ignore_ascii_case(host))
                     && path_matches(&route.path_prefix, path)
             })
             .max_by_key(|(_, route)| (route.host != "*", route.path_prefix.len()))

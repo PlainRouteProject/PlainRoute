@@ -1,7 +1,7 @@
 use pingora::http::ResponseHeader;
 use pingora::prelude::*;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Rule {
     from: String,
     to: String,
@@ -46,7 +46,8 @@ impl Rule {
         let absolute = to.starts_with("https://");
         if absolute && status.is_some() {
             let url = url::Url::parse(to).map_err(|_| "invalid HTTPS redirect URL")?;
-            if !url.username().is_empty()
+            if url.host_str().is_some_and(|host| host.contains('$'))
+                || !url.username().is_empty()
                 || url.password().is_some()
                 || url.query().is_some()
                 || url.fragment().is_some()
@@ -101,6 +102,17 @@ fn best<'a>(rules: &'a [Rule], path: &str, https: bool) -> Option<&'a Rule> {
         .max_by_key(|r| r.from.len())
 }
 
+// Build the effective table once and validate cycles across both scopes.
+pub fn inherit(rules: &mut Vec<Rule>, global: &[Rule]) -> Result<(), String> {
+    let local_count = rules.len();
+    for rule in global {
+        if !rules[..local_count].iter().any(|r| r.from == rule.from) {
+            rules.push(rule.clone());
+        }
+    }
+    validate(rules)
+}
+
 pub fn validate(rules: &[Rule]) -> Result<(), String> {
     for (i, rule) in rules.iter().enumerate() {
         if rules[..i].iter().any(|r| r.from == rule.from) {
@@ -121,6 +133,37 @@ pub fn validate(rules: &[Rule]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// Only use a configured name. Client-supplied ports and arbitrary Host values
+// must never become part of the authority of an HTTPS redirect.
+pub async fn upgrade(
+    session: &mut Session,
+    name: &str,
+    status: u16,
+    port: Option<u16>,
+) -> Result<()> {
+    let origin = match port {
+        Some(p) => format!("https://{name}:{p}"),
+        None => format!("https://{name}"),
+    };
+    let uri = session
+        .req_header()
+        .uri
+        .path_and_query()
+        .map_or("/", |s| s.as_str());
+    if !uri.starts_with('/') || uri.contains('\\') {
+        return session.respond_error(400).await;
+    }
+    let mut response = ResponseHeader::build(status, Some(2))?;
+    response.insert_header("Location", format!("{origin}{uri}"))?;
+    response.insert_header("Content-Length", "0")?;
+    if !session.as_downstream_mut().is_body_empty() {
+        session.as_downstream_mut().set_keepalive(None);
+    }
+    session
+        .write_response_header(Box::new(response), true)
+        .await
 }
 
 pub async fn apply(rules: &[Rule], session: &mut Session, https: bool) -> Result<bool> {

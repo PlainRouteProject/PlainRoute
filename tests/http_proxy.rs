@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 mod content;
 mod policy;
 mod protocols;
+mod sites;
 mod static_files;
 mod tls;
 

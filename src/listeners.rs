@@ -80,7 +80,7 @@ enum DefaultCertificate {
     Auto(acme::Settings),
 }
 
-fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
             !label.is_empty()
@@ -98,6 +98,15 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Builder {
+    pub fn site_defaults(&mut self) {
+        if self.binds.is_empty() {
+            self.binds.push((0, ([0, 0, 0, 0], 80).into(), Some(false)));
+            if self.default.is_some() || !self.names.is_empty() {
+                self.binds.push((0, ([0, 0, 0, 0], 443).into(), Some(true)));
+            }
+        }
+    }
+
     pub fn parse(&mut self, line: usize, parts: &[&str]) -> Result<(), String> {
         match parts {
             ["listen", address] | ["listen", address, "http" | "https"] => {

@@ -32,9 +32,18 @@ struct Plainroute {
     config: watch::Receiver<Arc<Config>>,
 }
 
+fn authority(req: &RequestHeader) -> &str {
+    req.headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| req.uri.authority().map(|a| a.as_str()))
+        .unwrap_or("")
+}
+
 struct RequestContext {
     config: Arc<Config>,
     https: bool,
+    site: Option<Arc<config::VirtualHost>>,
     upstream: Option<pool::Selection>,
     content: content::Exchange,
     used: usize,
@@ -42,6 +51,13 @@ struct RequestContext {
 }
 
 impl RequestContext {
+    fn body_limit(&self) -> Option<usize> {
+        self.site
+            .as_ref()
+            .and_then(|s| s.body)
+            .unwrap_or(self.config.policy.max_body)
+    }
+
     fn selected(&self) -> Result<&Upstream> {
         self.upstream
             .as_deref()
@@ -60,6 +76,7 @@ impl ProxyHttp for Plainroute {
         RequestContext {
             config: Arc::clone(&self.config.borrow()),
             https: false,
+            site: None,
             upstream: None,
             content: Default::default(),
             used: 0,
@@ -73,9 +90,24 @@ impl ProxyHttp for Plainroute {
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         let mut peer = ctx.selected()?.peer();
-        peer.options.connection_timeout = Some(ctx.config.connect_timeout);
-        peer.options.read_timeout = Some(ctx.config.read_timeout);
-        peer.options.write_timeout = Some(ctx.config.write_timeout);
+        peer.options.connection_timeout = Some(
+            ctx.site
+                .as_ref()
+                .and_then(|s| s.connect)
+                .unwrap_or(ctx.config.connect_timeout),
+        );
+        peer.options.read_timeout = Some(
+            ctx.site
+                .as_ref()
+                .and_then(|s| s.read)
+                .unwrap_or(ctx.config.read_timeout),
+        );
+        peer.options.write_timeout = Some(
+            ctx.site
+                .as_ref()
+                .and_then(|s| s.write)
+                .unwrap_or(ctx.config.write_timeout),
+        );
         Ok(Box::new(peer))
     }
 
@@ -105,27 +137,63 @@ impl ProxyHttp for Plainroute {
             session.respond_error(400).await?;
             return Ok(true);
         }
-        if let Some(status) = ctx.config.policy.reject(session) {
+        let mut matched = None;
+        if !ctx.config.sites.is_empty() {
+            let input = authority(req);
+            let host = match input.parse::<http::uri::Authority>() {
+                Ok(a)
+                    if !input.contains('@')
+                        && req.headers.get_all("host").iter().count() <= 1
+                        && (a.host().len() == input.len() || a.port_u16().is_some()) =>
+                {
+                    a
+                }
+                _ => {
+                    session.respond_error(400).await?;
+                    return Ok(true);
+                }
+            };
+            let name = host.host().strip_suffix('.').unwrap_or(host.host());
+            if name.is_empty() || name.ends_with('.') {
+                session.respond_error(400).await?;
+                return Ok(true);
+            }
+            if let Some((canonical, site)) = ctx.config.site(name) {
+                ctx.site = Some(site.clone());
+                if !site.allows(
+                    session
+                        .server_addr()
+                        .and_then(|a| a.as_inet())
+                        .map(|a| a.ip()),
+                    ctx.https,
+                ) {
+                    session.respond_error(404).await?;
+                    return Ok(true);
+                }
+                matched = Some(canonical);
+            }
+        }
+        if let Some(status) = ctx.config.policy.reject(session, ctx.body_limit()) {
             session.as_downstream_mut().set_keepalive(None);
             session.respond_error(status).await?;
             return Ok(true);
         }
-        if !ctx.config.rules.is_empty()
-            && rules::apply(&ctx.config.rules, session, ctx.https).await?
+        if !ctx.https
+            && let Some((code, port)) = ctx.site.as_ref().and_then(|site| site.redirect)
         {
+            let name = matched.expect("redirect requires a named site");
+            rules::upgrade(session, name, code, port).await?;
+            return Ok(true);
+        }
+        let rules = ctx.site.as_ref().map_or(&ctx.config.rules, |s| &s.rules);
+        if !rules.is_empty() && rules::apply(rules, session, ctx.https).await? {
             return Ok(true);
         }
         if ctx.config.metrics_path.as_deref() == Some(session.req_header().uri.path()) {
             ctx.config.metrics.serve(&ctx.config, session).await?;
             return Ok(true);
         }
-        let host = session
-            .req_header()
-            .headers
-            .get("host")
-            .and_then(|value| value.to_str().ok())
-            .or_else(|| session.req_header().uri.authority().map(|a| a.as_str()))
-            .unwrap_or("");
+        let host = matched.unwrap_or_else(|| authority(session.req_header()));
         let path = session.req_header().uri.path();
         let Some(index) = ctx.config.find_route(host, path) else {
             session.respond_error(404).await?;
@@ -205,9 +273,11 @@ impl ProxyHttp for Plainroute {
         if session.response_written().is_some_and(|r| r.status == 101) {
             return Ok(());
         }
-        ctx.config
-            .policy
-            .check_chunk(&mut ctx.used, body.as_ref().map_or(0, bytes::Bytes::len))
+        policy::Policy::check_chunk(
+            ctx.body_limit(),
+            &mut ctx.used,
+            body.as_ref().map_or(0, bytes::Bytes::len),
+        )
     }
     async fn response_filter(
         &self,

@@ -15,7 +15,7 @@ pub struct Policy {
     block: Vec<IpNet>,
     max_connections: Option<usize>,
     max_rate: Option<usize>,
-    max_body: Option<usize>,
+    pub max_body: Option<usize>,
     active: Arc<AtomicUsize>,
     rates: Option<SharedRates>,
 }
@@ -36,7 +36,7 @@ impl Drop for Permit {
     }
 }
 
-fn size(text: &str) -> Option<usize> {
+pub fn size(text: &str) -> Option<usize> {
     let n = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
@@ -155,7 +155,7 @@ impl Policy {
         true
     }
 
-    pub fn reject(&self, session: &Session) -> Option<u16> {
+    pub fn reject(&self, session: &Session, max_body: Option<usize>) -> Option<u16> {
         if !self.allow.is_empty() || !self.block.is_empty() || self.max_rate.is_some() {
             let Some(ip) = session
                 .as_downstream()
@@ -172,7 +172,7 @@ impl Policy {
                 return Some(429);
             }
         }
-        if let Some(max) = self.max_body
+        if let Some(max) = max_body
             && let Some(len) = session.req_header().headers.get("content-length")
             && len
                 .to_str()
@@ -185,8 +185,8 @@ impl Policy {
         None
     }
 
-    pub fn check_chunk(&self, used: &mut usize, bytes: usize) -> Result<()> {
-        if let Some(max) = self.max_body {
+    pub fn check_chunk(max_body: Option<usize>, used: &mut usize, bytes: usize) -> Result<()> {
+        if let Some(max) = max_body {
             *used = used
                 .checked_add(bytes)
                 .filter(|n| *n <= max)
