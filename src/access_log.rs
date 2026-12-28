@@ -53,3 +53,94 @@ pub async fn flush_until(mut stop: oneshot::Receiver<()>) {
     }
     LINES.with_borrow_mut(flush);
 }
+
+#[derive(Debug, Default)]
+pub struct Logs {
+    access: Option<Destination>,
+    error: Option<Destination>,
+}
+
+#[derive(Debug)]
+struct Destination {
+    path: std::path::PathBuf,
+    file: std::sync::OnceLock<std::sync::Arc<std::fs::File>>,
+}
+
+impl Logs {
+    pub fn configure(
+        &mut self,
+        kind: &str,
+        value: &str,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        let target = if kind == "access_log" {
+            &mut self.access
+        } else {
+            &mut self.error
+        };
+        if target.is_some() {
+            return Err(format!("duplicate {kind}"));
+        }
+        let path = dir.join(value);
+        if path.exists() && !path.is_file() {
+            return Err(format!("expected a regular log file: {}", path.display()));
+        }
+        if path.parent().is_none_or(|p| !p.is_dir()) {
+            return Err(format!("missing log directory for {}", path.display()));
+        }
+        *target = Some(Destination {
+            path,
+            file: Default::default(),
+        });
+        Ok(())
+    }
+
+    // check never creates files. Open destinations before a live configuration
+    // can replace the old snapshot. Reopening on reload supports log rotation.
+    pub fn open(&self) -> Result<(), String> {
+        for dest in [&self.access, &self.error].into_iter().flatten() {
+            if dest.file.get().is_none() {
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&dest.path)
+                    .map_err(|e| format!("cannot open log {}: {e}", dest.path.display()))?;
+                let _ = dest.file.set(std::sync::Arc::new(file));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_files(&self) -> bool {
+        self.access.is_some() || self.error.is_some()
+    }
+
+    pub async fn emit(&self, line: String, failed: bool) {
+        if self.access.is_none() {
+            record(format_args!("{line}"));
+        }
+        let access = self.access.as_ref().and_then(|d| d.file.get()).cloned();
+        let error = self
+            .error
+            .as_ref()
+            .filter(|_| failed)
+            .and_then(|d| d.file.get())
+            .cloned();
+        if access.is_none() && error.is_none() {
+            return;
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            for (file, prefix) in [(access, ""), (error, "error ")] {
+                if let Some(file) = file
+                    && let Err(e) = (&*file).write_all(format!("{prefix}{line}\n").as_bytes())
+                {
+                    eprintln!("site log write failed: {e}");
+                }
+            }
+        })
+        .await;
+        if let Err(e) = result {
+            eprintln!("site log task failed: {e}");
+        }
+    }
+}

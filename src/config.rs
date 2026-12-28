@@ -87,7 +87,7 @@ impl Config {
                     contact = Some(*email);
                 }
                 ["site", names @ .., "{"] => {
-                    let block = sites::parse(names, line_number, &mut lines)?;
+                    let block = sites::parse(names, line_number, &mut lines, dir)?;
                     let settings = site_settings.len();
                     site_settings.push((line_number, block.site));
                     for name in block.names {
@@ -292,6 +292,13 @@ impl Config {
             }
         })?;
         Some((entry.0, entry.1))
+    }
+
+    pub fn open_logs(&self) -> Result<(), String> {
+        for site in self.sites.values() {
+            site.logs.open()?;
+        }
+        Ok(())
     }
 
     pub fn find_route(&self, host: &str, path: &str) -> Option<usize> {

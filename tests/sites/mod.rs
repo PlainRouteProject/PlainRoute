@@ -140,6 +140,74 @@ fn per_site_chunked_limit_is_enforced() {
 }
 
 #[test]
+fn site_logs_and_static_headers_survive_reload_but_do_not_leak() {
+    let settings = "cache 10s
+    site docs.test {
+        static site
+        response_header X-App docs
+        access_log logs/a.log
+        error_log logs/e.log
+    }
+    site other.test {
+        route /only -> static site
+    }
+    site * {
+        static site
+        http_only on
+    }";
+    let mut proxy = Proxy::with_files(settings, |dir| {
+        fs::create_dir(dir.join("site")).unwrap();
+        fs::create_dir(dir.join("logs")).unwrap();
+        fs::write(dir.join("site/index.html"), "static").unwrap();
+    });
+    for _ in 0..2 {
+        let r = request(proxy.port, "docs.test", "/");
+        assert_eq!(r.headers["x-app"], "docs");
+        assert_eq!(r.body, b"static");
+    }
+    assert!(
+        request(proxy.port, "docs.test", "/missing?secret=private")
+            .first_line
+            .contains(" 404 ")
+    );
+    assert!(
+        request(proxy.port, "other.test", "/")
+            .first_line
+            .contains(" 404 ")
+    );
+    assert_eq!(request(proxy.port, "unknown.test", "/").body, b"static");
+    proxy.rewrite(0, &settings.replace("logs/a.log", "missing/file"));
+    proxy.control("reload", false);
+    assert_eq!(
+        request(proxy.port, "docs.test", "/").headers["x-app"],
+        "docs"
+    );
+    proxy.rewrite(
+        0,
+        &settings
+            .replace("logs/a.log", "logs/new.log")
+            .replace("X-App docs", "X-App reloaded"),
+    );
+    proxy.control("reload", true);
+    assert_eq!(
+        request(proxy.port, "docs.test", "/").headers["x-app"],
+        "reloaded"
+    );
+    proxy.control("stop", true);
+    proxy.wait_for_exit();
+    let log =
+        |file: &str| fs::read_to_string(proxy.directory.path().join("logs").join(file)).unwrap();
+    assert_eq!(log("a.log").lines().count(), 4);
+    assert_eq!(log("new.log").lines().count(), 1);
+    assert_eq!(log("e.log").lines().count(), 1);
+    assert!(log("e.log").contains("status=404"));
+    for f in ["a.log", "new.log", "e.log"] {
+        assert!(!log(f).contains("private"));
+        assert!(!log(f).contains("other.test"));
+    }
+}
+
+#[test]
 fn unknown_hosts_and_disabled_families_never_redirect() {
     let p = Proxy::with_routes(
         "site allowed.test {\n redirect https:8443 308\n proxy http://127.0.0.1:1\n}\nsite ipv6.test {\n ip ipv6\nredirect https\n proxy http://127.0.0.1:1\n}",
@@ -183,6 +251,7 @@ fn invalid_sites_and_unsafe_headers_cannot_replace_the_live_configuration() {
         "redirect https:0",
         "redirect / -> https://$host 301",
         "redirect /a -> /b\nredirect /b -> /a",
+        "access_log missing/example.log",
         "route /files -> static . index ../secret",
         "route /files -> static . index",
         "route /files -> static . index bad\\path",

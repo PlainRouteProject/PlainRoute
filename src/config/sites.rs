@@ -1,11 +1,13 @@
-//! Parse one site once. Aliases share the same settings and policies.
+//! Parse one site once. Aliases share the same settings, policies and log files.
 use super::parse_duration;
 use crate::{
+    access_log::Logs,
     headers::{Headers, Host},
     listeners,
     rules::Rule,
 };
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Default)]
@@ -18,6 +20,7 @@ pub struct Site {
     pub headers: Headers,
     pub rules: Vec<Rule>,
     pub redirect: Option<(u16, Option<u16>)>,
+    pub logs: Logs,
     pub http_only: bool,
     ipv6: Option<bool>,
 }
@@ -42,6 +45,7 @@ pub fn parse<'a>(
     names: &[&'a str],
     start: usize,
     lines: &mut impl Iterator<Item = (usize, &'a str)>,
+    dir: &Path,
 ) -> Result<Block<'a>, String> {
     let wildcard = names == ["*"];
     if names.is_empty() || (!wildcard && !names.iter().all(|n| listeners::valid_name(n))) {
@@ -177,6 +181,9 @@ pub fn parse<'a>(
                 };
             }
             ["request_header" | "response_header", ..] => site.headers.parse(&p).map_err(err)?,
+            ["access_log" | "error_log", value] => {
+                site.logs.configure(p[0], value, dir).map_err(|e| err(&e))?;
+            }
             _ => return Err(err(&format!("invalid site directive '{}'", p[0]))),
         }
     }

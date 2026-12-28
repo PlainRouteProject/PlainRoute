@@ -93,6 +93,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
         read_error: None,
     };
     let mut listeners = bind_all(&config, &[]).await?;
+    config.open_logs()?;
     let mut checks = HealthChecks::new();
     checks.update(&config.pools);
     let count = config.workers.unwrap_or_else(|| {
@@ -366,7 +367,11 @@ async fn prepare(
     listeners: &[BoundListener],
 ) -> Result<(Arc<Config>, Vec<BoundListener>), String> {
     // DNS and certificate file reads can block. Keep serving the old snapshot.
-    let parse = tokio::task::spawn_blocking(move || Config::load(&input, &path, Some(&current)));
+    let parse = tokio::task::spawn_blocking(move || {
+        let config = Config::load(&input, &path, Some(&current))?;
+        config.open_logs()?;
+        Ok::<_, String>(config)
+    });
     let config = timeout(Duration::from_secs(15), parse)
         .await
         .map_err(|_| "configuration validation timed out")?

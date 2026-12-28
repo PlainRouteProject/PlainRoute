@@ -315,13 +315,29 @@ impl ProxyHttp for Plainroute {
         if ctx.config.metrics_path.is_some() {
             ctx.config.metrics.record(status, ctx.started.elapsed());
         }
+        let failed = error.is_some() || status >= 400 || status == 0;
         let error = error.map(|value| value.etype().as_str()).unwrap_or("-");
-        access_log::record(format_args!(
-            "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error}",
-            session.req_header().method,
-            access_log::Peer(ctx.upstream.as_ref().map(|server| server.addr)),
-            ctx.started.elapsed().as_millis()
-        ));
+        let (logs, line) = {
+            let fields = format_args!(
+                "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error}",
+                session.req_header().method,
+                access_log::Peer(ctx.upstream.as_ref().map(|server| server.addr)),
+                ctx.started.elapsed().as_millis()
+            );
+            let Some(site) = ctx.site.as_ref().filter(|s| s.logs.has_files()) else {
+                access_log::record(fields);
+                return;
+            };
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let client = access_log::Peer(session.client_addr().and_then(|a| a.as_inet()).copied());
+            (
+                &site.logs,
+                format!("{fields} timestamp_ms={} client={client}", time.as_millis()),
+            )
+        };
+        logs.emit(line, failed).await;
     }
 
     async fn fail_to_proxy(
