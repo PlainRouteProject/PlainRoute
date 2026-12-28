@@ -25,6 +25,7 @@ Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` header
 - [Multiple listeners, SNI, HTTP/3 and automatic HTTPS](docs/listeners.md)
 - [HTTPS backends, weighted balancing, HTTP/2, WebSocket and gRPC](docs/upstreams.md)
 - [Docker and systemd installation](deploy/README.md)
+- [CI checks, downloads and versioned releases](docs/releases.md)
 - [Reproducible proxy benchmarks](benchmarks/README.md)
 
 ## Static files
