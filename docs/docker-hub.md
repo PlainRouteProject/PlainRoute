@@ -1,15 +1,21 @@
 # Plainroute
 
-Rust reverse proxy and static file server with readable configuration, HTTPS and load balancing.
+Rust reverse proxy and static file server with automatic HTTPS, HTTP/3 and load balancing.
 
-Route requests by host and path, serve a website, or balance traffic across healthy backends. Plainroute supports HTTP/2, HTTP/3, WebSocket and gRPC, with configuration checks and graceful reloads.
+Use a plain text configuration file to route requests by host and path, serve a website or balance traffic across healthy backends. Plainroute also supports HTTP/2, WebSocket and gRPC. You can validate changes before reloading.
 
 ## Try it locally
 
-The image includes a sample site, so you can start without a backend.
+The image includes a sample site, so you can start without a backend. Pull the image and check the bundled configuration without opening a port.
 
 ```sh
 docker pull miladsade96/plainroute:latest
+docker run --rm --network none miladsade96/plainroute:latest check
+```
+
+Once you see `configuration OK`, start the server and request the sample page.
+
+```sh
 docker run -d --name plainroute -p 127.0.0.1:8080:8080 miladsade96/plainroute:latest
 curl -f http://127.0.0.1:8080/
 ```
