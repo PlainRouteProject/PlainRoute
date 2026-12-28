@@ -9,7 +9,7 @@ The [published image](https://hub.docker.com/r/miladsade96/plainroute) targets `
 The following commands use the sample configuration in this repository. For a backend on a shared network, see the [reverse proxy example](../docs/docker-hub.md#proxy-an-application).
 
 ```sh
-image=miladsade96/plainroute:v0.1.0
+image=miladsade96/plainroute:v0.2.0
 docker pull "$image"
 docker run --name plainroute -d -p 127.0.0.1:8080:8080 \
   -v "$PWD/deploy:/etc/plainroute:ro" \
@@ -22,6 +22,8 @@ docker rm plainroute
 ```
 
 The image runs as UID and GID 10001. Give that user read access to configuration, site files and any mounted certificates. Mount the whole configuration directory so atomic file replacements are visible. Keep private keys outside web roots. The state volume holds the ACME cache. For HTTP/3, publish UDP and TCP on the same HTTPS port. Use the same external and internal port to keep `Alt-Svc` accurate. A backend at `127.0.0.1` runs in the same container. Use the backend's service name for another container on the same Docker network.
+
+For [per-site logs](../docs/sites.md#limits-headers-and-logs), choose writable paths such as `access_log /var/lib/plainroute/app.access.log` and `error_log /var/lib/plainroute/app.error.log`. The example above mounts a persistent volume there. Relative paths resolve under the read-only configuration directory. Reload after rotating log files.
 
 ### Build locally
 
@@ -48,6 +50,6 @@ sudo journalctl -u plainroute -n 25
 sudo systemctl stop plainroute
 ```
 
-The unit uses a dynamic account, private temporary files and a writable state directory at `/var/lib/plainroute`. Serve content outside home directories. To use manual private keys, provide them through a restricted group and grant the service that supplementary group with a systemd override. Use `systemctl reload` so the control command runs as the service account. Keep `TimeoutStopSec` and the Docker stop timeout above the configured drain timeout. Increase the service timeout if your configuration takes longer to resolve or drain.
+The unit uses a dynamic account, private temporary files and a writable state directory at `/var/lib/plainroute`. For file logging, the same absolute paths under `/var/lib/plainroute` work with this unit. Serve content outside home directories. To use manual private keys, provide them through a restricted group and grant the service that supplementary group with a systemd override. Use `systemctl reload` so the control command runs as the service account. Keep `TimeoutStopSec` and the Docker stop timeout above the configured drain timeout. Increase the service timeout if your configuration takes longer to resolve or drain.
 
 For an upgrade, keep the previous binary or image and its configuration. Validate the new configuration and smoke test on a separate port, then restart with the new binary. Restore the previous pair and restart to roll back. Back up the private ACME state separately.

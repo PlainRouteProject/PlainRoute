@@ -27,7 +27,7 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080/) in your browser. To remove 
 The image targets **Linux x86-64** (`linux/amd64`).
 
 - `latest` tracks the highest stable [GitHub release](https://github.com/PlainRouteProject/PlainRoute/releases).
-- A version tag such as `v0.1.0` keeps deployments on a specific release. For an exact image, pin the digest from the [Tags page](https://hub.docker.com/r/miladsade96/plainroute/tags).
+- A version tag such as `v0.2.0` keeps deployments on a specific release. For an exact image, pin the digest from the [Tags page](https://hub.docker.com/r/miladsade96/plainroute/tags).
 
 ## Proxy an application
 
@@ -57,10 +57,37 @@ docker exec plainroute plainroute check && docker exec plainroute plainroute rel
 
 The process runs as UID and GID `10001`. Give it read access to configuration, certificates and site files. Keep the state volume writable for automatic HTTPS. To serve your own site, mount its directory at `/srv/plainroute:ro` and use `route * / -> static /srv/plainroute`.
 
+## Serve multiple domains
+
+Starting with [v0.2.0](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.0), you can give each application its own limits, headers and aliases. On the same Docker network as above, replace `config/plainroute.conf` with this example and run the check and reload commands again.
+
+```text
+listen 0.0.0.0:8080
+
+site docs.test www.docs.test {
+    static /srv/plainroute
+    response_header X-Site docs
+}
+
+site api.test {
+    proxy http://api:3000
+    preserve_host name
+    limit body 64MiB
+}
+```
+
+The first request serves the bundled site with an `X-Site: docs` header. The second goes to the API with `Host: api.test`.
+
+```sh
+curl -i -H 'Host: www.docs.test' http://127.0.0.1:8080/
+curl -i -H 'Host: api.test' http://127.0.0.1:8080/
+```
+
 ## Documentation
 
 - [Configuration and examples](https://github.com/PlainRouteProject/PlainRoute#readme)
 - [Docker deployment and upgrades](https://github.com/PlainRouteProject/PlainRoute/blob/main/deploy/README.md#docker)
+- [Sites, per-domain certificates and logs](https://github.com/PlainRouteProject/PlainRoute/blob/main/docs/sites.md)
 - [TLS, SNI and HTTP/3](https://github.com/PlainRouteProject/PlainRoute/blob/main/docs/listeners.md)
 - [Upstreams, health checks and load balancing](https://github.com/PlainRouteProject/PlainRoute/blob/main/docs/upstreams.md)
 - [Report an issue](https://github.com/PlainRouteProject/PlainRoute/issues)

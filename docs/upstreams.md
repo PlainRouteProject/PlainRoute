@@ -1,6 +1,6 @@
 # Upstreams and protocols
 
-Start with a single backend. Plainroute keeps the original path and query, sends the backend address as `Host`, and passes the client's original authority in `X-Forwarded-Host`.
+Start with a single backend. By default, Plainroute keeps the original path and query, sends the backend address as `Host` and passes the client's original authority in `X-Forwarded-Host`. Use [`preserve_host`](sites.md#limits-headers-and-logs) inside a site block for applications that build links from the public hostname.
 
 ```text
 listen 127.0.0.1:8080

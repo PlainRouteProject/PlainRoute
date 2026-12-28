@@ -35,14 +35,37 @@ To retry either operation, open [Actions → Docker Hub](https://github.com/Plai
 
 ## Installing a release
 
-Download the two archives and `SHA256SUMS` from the same release. On Linux, verify and extract them as follows.
+Download `SHA256SUMS` and the archive for your platform from the same release, such as [v0.2.0](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.0). Both packages include the static and [multi-site](sites.md) examples.
+
+### Linux x86-64
+
+On Ubuntu 24.04 or a compatible glibc system, run these commands from the download directory. Extraction runs only if the Linux checksum matches.
 
 ```sh
-sha256sum --check SHA256SUMS
-mkdir plainroute-release
-tar -xzf plainroute-linux-x86_64.tar.gz -C plainroute-release
-cd plainroute-release
-./plainroute check plainroute.static.conf
+grep '  plainroute-linux-x86_64[.]tar[.]gz$' SHA256SUMS | sha256sum --check - &&
+  mkdir plainroute-release &&
+  tar -xzf plainroute-linux-x86_64.tar.gz -C plainroute-release &&
+  cd plainroute-release &&
+  ./plainroute check plainroute.static.conf &&
+  ./plainroute check plainroute.sites.conf
 ```
 
-On Windows, compare `Get-FileHash .\plainroute-windows-x86_64.zip -Algorithm SHA256` with the corresponding line in `SHA256SUMS`, extract the ZIP, then run `.\plainroute.exe check plainroute.static.conf`. Linux binaries target Ubuntu 24.04 or compatible glibc systems. For containers, pull `miladsade96/plainroute:latest` to try the newest stable build or pin an existing tag such as `miladsade96/plainroute:v0.1.0`. See [deployment instructions](../deploy/README.md) for running the service, mounting certificates and rolling back.
+### Windows x86-64
+
+Run this PowerShell block from the download directory.
+
+```powershell
+$archive = 'plainroute-windows-x86_64.zip'
+$hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+if ((Get-Content .\SHA256SUMS) -notcontains "$hash  $archive") {
+    throw 'Windows archive checksum mismatch'
+}
+Expand-Archive -LiteralPath $archive -DestinationPath .\plainroute-release -ErrorAction Stop
+Set-Location .\plainroute-release
+.\plainroute.exe check plainroute.static.conf
+.\plainroute.exe check plainroute.sites.conf
+```
+
+### Containers
+
+Pull `miladsade96/plainroute:latest` to try the newest stable build or pin an existing tag such as `miladsade96/plainroute:v0.2.0`. See [deployment instructions](../deploy/README.md) for running the service, mounting certificates and rolling back.

@@ -12,13 +12,15 @@ route example.test /api -> http://127.0.0.1:3001
 route * / -> http://127.0.0.1:3002
 ```
 
-The most specific host and then the longest matching path win. A path `/api` matches `/api` and `/api/users`, but not `/apix`. Unless a rewrite applies, Plainroute forwards the original request path and sets `Host` to the selected upstream's host and port. Requests with no matching route receive HTTP 404.
+The most specific host and then the longest matching path win. A path `/api` matches `/api` and `/api/users`, but not `/apix`. Plainroute forwards the original path unless a rewrite applies. By default, it sets `Host` to the selected upstream's host and port. Requests with no matching route receive HTTP 404.
 
 The timeout directives are optional and accept positive values in milliseconds (`500ms`) or seconds (`5s`). Defaults are 5 seconds for upstream connection and 30 seconds each for upstream reads and writes. Upstream connection failures return 502; upstream timeouts return 504 when a response has not already started. Each completed request writes an access line with method, host, path, status, upstream, duration, and error type.
 
-Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection.
+Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection. A [site block](docs/sites.md#limits-headers-and-logs) also sets `X-Real-IP` and `X-Forwarded-Port` and can use `preserve_host` to pass the public hostname to the backend.
 
 ## Multiple sites in v0.2.0
+
+[Download v0.2.0 for Linux or Windows](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.0) and [verify the package](docs/releases.md#installing-a-release). Both archives include the [multi-site example](plainroute.sites.conf).
 
 Group aliases and their policies in a `site` block. This example uses a PEM pair covering both names. Plainroute listens on IPv4 ports 80 and 443 and redirects HTTP requests to the matching HTTPS name.
 
@@ -42,7 +44,7 @@ Run the bundled site on [http://127.0.0.1:8080](http://127.0.0.1:8080/) without 
 docker run --rm --pull=always -p 127.0.0.1:8080:8080 miladsade96/plainroute:latest
 ```
 
-Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plainroute), `latest` tracks the highest stable release for Linux x86-64. Pin a version such as `miladsade96/plainroute:v0.1.0` or a digest for repeatable deployments. See the [Docker quickstart](docs/docker-hub.md) to proxy another container.
+Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plainroute), `latest` tracks the highest stable release for Linux x86-64. Pin a version such as `miladsade96/plainroute:v0.2.0` or a digest for repeatable deployments. See the [Docker quickstart](docs/docker-hub.md) to proxy another container.
 
 ## Configuration guides
 
@@ -65,6 +67,8 @@ route * / -> static ./public
 ```
 
 Try [plainroute.static.conf](plainroute.static.conf) with the included [example site](public/index.html). Run `cargo run --locked -- run plainroute.static.conf` and open [http://127.0.0.1:8080/](http://127.0.0.1:8080/). The example runs without a backend.
+
+Directory requests use `index.html` by default. To try several files in order, use `route * / -> static ./public index index.html index.htm`.
 
 To serve a single-page application alongside an API, add `spa` to the website route.
 
@@ -101,11 +105,11 @@ workers 4
 
 Use an integer from 1 to 256. Changing this setting requires a restart. A reload that changes it leaves the entire running configuration in place.
 
-Each worker writes access logs to stdout in batches of about 16 KiB, on a 100 ms timer and during graceful shutdown. Lines from different workers can appear out of order. An abrupt process exit can lose buffered lines.
+By default, each worker writes access logs to stdout in batches of about 16 KiB, on a 100 ms timer and during graceful shutdown. Lines from different workers can appear out of order. An abrupt process exit can lose buffered lines. Use [per-site log files](docs/sites.md#limits-headers-and-logs) to separate access and error records by application.
 
 ## HTTPS
 
-Add one `tls` line to serve HTTPS on the configured address. Plainroute terminates TLS and can forward requests to HTTP or HTTPS backends. Omit the line to serve plain HTTP.
+For one default certificate, add a `tls` line to the configuration. Plainroute terminates TLS and can forward requests to HTTP or HTTPS backends. For separate certificates and HTTP redirects per domain, see [site HTTPS settings](docs/sites.md#https-and-address-families).
 
 ```text
 listen 127.0.0.1:8443

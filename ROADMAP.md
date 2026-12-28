@@ -49,7 +49,7 @@ These are local Linux release builds on an i5-12450HX. The driver, proxy and sin
 | 21 | [Docker and systemd](deploy/README.md) | Lifecycle checks in [test-image.sh](scripts/test-image.sh) and [test-systemd.sh](scripts/test-systemd.sh) |
 | 22 | [GitHub Actions and releases](docs/releases.md) | Linux and Windows checks, archive verification, SHA-256 checksums, GitHub Releases, versioned Docker Hub images, verified `latest` and [Docker Hub page](docs/docker-hub.md) sync |
 
-## v0.2.0 — Multi-site deployments (implemented)
+## [v0.2.0](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.0) — Multi-site deployments (released)
 
 | Phase | Scope | Acceptance criteria |
 | --- | --- | --- |
