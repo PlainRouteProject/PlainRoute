@@ -24,6 +24,20 @@ struct BoundListener {
     tls: Option<Arc<Acceptor>>,
 }
 
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
 async fn bind_all(
     config: &Config,
     current: &[BoundListener],
@@ -52,9 +66,7 @@ async fn bind_all(
         let socket = match existing {
             Some(old) => Arc::clone(&old.socket),
             None => Arc::new(
-                TcpListener::bind(configured)
-                    .await
-                    .map_err(|e| format!("cannot listen on {configured}: {e}"))?,
+                bind_tcp(configured).map_err(|e| format!("cannot listen on {configured}: {e}"))?,
             ),
         };
         let addr = socket
@@ -361,4 +373,23 @@ async fn prepare(
         .map_err(|e| format!("validation failed: {e}"))??;
     let replacement = bind_all(&config, listeners).await?;
     Ok((Arc::new(config), replacement))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn wildcards_can_share_a_port_across_families() {
+    let v6 = match bind_tcp("[::]:0".parse().unwrap()) {
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(nix::libc::EAFNOSUPPORT | nix::libc::EADDRNOTAVAIL)
+            ) =>
+        {
+            return;
+        }
+        result => result.unwrap(),
+    };
+    let port = v6.local_addr().unwrap().port();
+    let v4 = bind_tcp(([0, 0, 0, 0], port).into()).unwrap();
+    assert_eq!(v4.local_addr().unwrap().port(), port);
 }

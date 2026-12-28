@@ -60,6 +60,22 @@ pub struct Server {
     timeout: Duration,
 }
 
+fn endpoint(server: ServerConfig, addr: SocketAddr) -> std::io::Result<Endpoint> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    Endpoint::new(
+        Default::default(),
+        Some(server),
+        socket.into(),
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
 impl Server {
     pub fn update(
         &mut self,
@@ -104,7 +120,7 @@ impl Server {
                     ep.set_server_config(Some(server.clone()));
                     continue;
                 }
-                let endpoint = match Endpoint::server(server.clone(), addr) {
+                let endpoint = match endpoint(server.clone(), addr) {
                     Ok(ep) => ep,
                     Err(e) => {
                         eprintln!(
