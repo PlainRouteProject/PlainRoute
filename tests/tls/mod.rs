@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 const TLS: &str = "tls cert.pem key.pem";
 
+mod listeners;
+
 fn identity() -> CertifiedKey {
     generate_simple_self_signed(vec!["example.test".into()]).unwrap()
 }
@@ -29,6 +31,15 @@ fn start(server: &TestServer, pair: &CertifiedKey) -> Proxy {
 }
 
 fn https(port: u16, pair: &CertifiedKey) -> BufReader<StreamOwned<ClientConnection, TcpStream>> {
+    https_for(port, pair, "example.test", true)
+}
+
+fn https_for(
+    port: u16,
+    pair: &CertifiedKey,
+    name: &'static str,
+    send_sni: bool,
+) -> BufReader<StreamOwned<ClientConnection, TcpStream>> {
     let mut roots = RootCertStore::empty();
     roots.add(pair.cert.der().clone()).unwrap();
     pingora::tls::install_default_crypto_provider();
@@ -39,8 +50,8 @@ fn https(port: u16, pair: &CertifiedKey) -> BufReader<StreamOwned<ClientConnecti
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let connection =
-        ClientConnection::new(Arc::new(config), "example.test".try_into().unwrap()).unwrap();
+    config.enable_sni = send_sni;
+    let connection = ClientConnection::new(Arc::new(config), name.try_into().unwrap()).unwrap();
     BufReader::new(StreamOwned::new(connection, connect(port).into_inner()))
 }
 

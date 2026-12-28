@@ -1,6 +1,8 @@
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use pingora::listeners::tls::Acceptor;
@@ -16,20 +18,58 @@ use crate::pool::HealthChecks;
 use workers::Workers;
 
 struct BoundListener {
-    socket: TcpListener,
+    socket: Arc<TcpListener>,
+    configured: SocketAddr,
     addr: SocketAddr,
+    tls: Option<Arc<Acceptor>>,
 }
 
-async fn bind(addr: SocketAddr) -> Result<BoundListener, String> {
-    let tcp = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
-    // Keep the configured address for reload comparisons, but report the
-    // actual port when the OS was asked to choose one.
-    let addr = tcp
-        .local_addr()
-        .map_err(|e| format!("cannot read listener address: {e}"))?;
-    Ok(BoundListener { socket: tcp, addr })
+async fn bind_all(
+    config: &Config,
+    current: &[BoundListener],
+) -> Result<Vec<BoundListener>, String> {
+    let settings = &config.listeners;
+    let tls = settings
+        .tls
+        .as_ref()
+        .map(|settings| Arc::new(Acceptor::from_server_config(Arc::clone(settings))));
+    let mut listeners = Vec::with_capacity(settings.addresses.len());
+    let mut bound = Vec::with_capacity(settings.addresses.len());
+    // Reserve all exact matches before reusing a socket for a protocol
+    // change. This keeps both ephemeral ports stable across reordering.
+    for &(configured, secure) in &settings.addresses {
+        let unchanged = current
+            .iter()
+            .find(|old| old.configured == configured && old.tls.is_some() == secure);
+        let existing = unchanged.or_else(|| {
+            current.iter().find(|old| {
+                old.configured == configured
+                    && !settings
+                        .addresses
+                        .contains(&(configured, old.tls.is_some()))
+            })
+        });
+        let socket = match existing {
+            Some(old) => Arc::clone(&old.socket),
+            None => Arc::new(
+                TcpListener::bind(configured)
+                    .await
+                    .map_err(|e| format!("cannot listen on {configured}: {e}"))?,
+            ),
+        };
+        let addr = socket
+            .local_addr()
+            .map_err(|e| format!("cannot read listener address: {e}"))?;
+        bound.push((addr, secure));
+        listeners.push(BoundListener {
+            socket,
+            configured,
+            addr,
+            tls: if secure { tls.clone() } else { None },
+        });
+    }
+    settings.set_bound(bound);
+    Ok(listeners)
 }
 
 pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), String> {
@@ -40,7 +80,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
         pending: None,
         read_error: None,
     };
-    let mut listener = bind(config.listen).await?;
+    let mut listeners = bind_all(&config, &[]).await?;
     let mut checks = HealthChecks::new();
     checks.update(&config.pools);
     let count = config.workers.unwrap_or_else(|| {
@@ -51,10 +91,23 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
     let (active, config) = watch::channel(Arc::new(config));
     let mut workers = Workers::start(count, config)?;
     let (shutdown, shutdown_rx) = watch::channel(false);
+
+    let mut renewals = JoinSet::new();
+    {
+        let config = active.borrow();
+
+        crate::acme::update(config.listeners.automatic.as_ref(), &mut renewals);
+    }
     let mut clients = JoinSet::new();
     let signal = termination_signal();
     tokio::pin!(signal);
-    println!("plainroute listening on {}", listener.addr);
+    // Write all addresses together so a supervisor observing the first line
+    // can immediately discover every OS-assigned port.
+    let startup = listeners
+        .iter()
+        .map(|l| format!("plainroute listening on {}\n", l.addr))
+        .collect::<String>();
+    print!("{startup}");
 
     let stop = loop {
         let current = Arc::clone(&active.borrow());
@@ -63,8 +116,8 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
                 result.map_err(|e| format!("shutdown signal: {e}"))?;
                 break None;
             }
-            change = changes.next(&current) => change,
-            _ = accept_clients(&listener.socket, &current, &mut workers, &shutdown_rx, &mut clients) => unreachable!(),
+            change = changes.next(&current, &listeners) => change,
+            _ = accept_clients(&listeners, &current, &mut workers, &shutdown_rx, &mut clients) => unreachable!(),
         };
         match change {
             Change::Stop(request) => break Some(request),
@@ -73,14 +126,15 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
                 replacement,
                 request,
             } => {
-                // All fallible work (including binding a new address) is complete.
-                // No accepts occur between swapping the listener and publishing.
-                if let Some(new) = replacement {
-                    listener = new;
-                }
+                // Every bind and certificate check succeeded. No TCP accepts
+                // occur between swapping sockets and publishing the routes.
+                listeners = replacement;
+                crate::acme::update(config.listeners.automatic.as_ref(), &mut renewals);
                 checks.update(&config.pools);
                 active.send_replace(config);
-                eprintln!("configuration reloaded: listening on {}", listener.addr);
+                for listener in &listeners {
+                    eprintln!("configuration reloaded: listening on {}", listener.addr);
+                }
                 if let Some(request) = request {
                     tokio::spawn(request.respond(Ok(())));
                 }
@@ -88,10 +142,11 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
         }
     };
 
-    drop(listener);
+    drop(listeners);
     drop(checks);
     drop(changes);
     shutdown.send_replace(true);
+    renewals.abort_all();
     workers.cleanup().await;
     let limit = active.borrow().shutdown_timeout;
     eprintln!("shutdown started: draining connections for up to {limit:?}");
@@ -122,16 +177,13 @@ async fn drain(mut clients: JoinSet<()>, limit: Duration) {
 }
 
 async fn accept_clients(
-    listener: &TcpListener,
+    listeners: &[BoundListener],
     config: &Config,
     workers: &mut Workers,
     shutdown: &watch::Receiver<bool>,
     clients: &mut JoinSet<()>,
 ) {
-    let tls = config
-        .tls
-        .as_ref()
-        .map(|settings| Arc::new(Acceptor::from_server_config(Arc::clone(settings))));
+    let mut next = 0;
     loop {
         tokio::select! {
             result = clients.join_next(), if !clients.is_empty() => {
@@ -139,9 +191,21 @@ async fn accept_clients(
                     eprintln!("connection task failed: {e}");
                 }
             }
-            result = listener.accept() => match result {
-                Ok((socket, peer)) => {
-                    if let Err(e) = workers.dispatch(socket, peer, tls.clone(), shutdown.clone(), clients) {
+            // Rotate the starting point to serve busy ports fairly. Each
+            // pending socket registers this task as its only accept waiter.
+            result = poll_fn(|cx| {
+                for _ in 0..listeners.len() {
+                    let listener = &listeners[next];
+                    next = (next + 1) % listeners.len();
+                    if let Poll::Ready(result) = listener.socket.poll_accept(cx) {
+                        return Poll::Ready(result.map(|(socket, peer)| (socket, peer, listener.tls.clone())));
+                    }
+                }
+                Poll::Pending
+            }) => match result {
+                Ok((socket, peer, tls)) => {
+                    let Some(permit) = config.policy.connection() else { continue };
+                    if let Err(e) = workers.dispatch(socket, peer, tls, shutdown.clone(), clients, permit) {
                         eprintln!("cannot dispatch connection: {e}");
                     }
                 }
@@ -174,7 +238,7 @@ enum Change {
     Stop(Request),
     Reload {
         config: Arc<Config>,
-        replacement: Option<BoundListener>,
+        replacement: Vec<BoundListener>,
         request: Option<Request>,
     },
 }
@@ -188,7 +252,7 @@ struct Changes {
 }
 
 impl Changes {
-    async fn next(&mut self, current: &Arc<Config>) -> Change {
+    async fn next(&mut self, current: &Arc<Config>, listeners: &[BoundListener]) -> Change {
         loop {
             let request = tokio::select! {
                 // Only race the cancel-safe accept against the timer. Once
@@ -244,6 +308,7 @@ impl Changes {
                 self.observed.clone(),
                 self.path.clone(),
                 Arc::clone(current),
+                listeners,
             )
             .await
             {
@@ -269,18 +334,14 @@ async fn prepare(
     input: String,
     path: PathBuf,
     current: Arc<Config>,
-) -> Result<(Arc<Config>, Option<BoundListener>), String> {
-    let listen = current.listen;
+    listeners: &[BoundListener],
+) -> Result<(Arc<Config>, Vec<BoundListener>), String> {
     // DNS and certificate file reads can block. Keep serving the old snapshot.
     let parse = tokio::task::spawn_blocking(move || Config::load(&input, &path, Some(&current)));
     let config = timeout(Duration::from_secs(15), parse)
         .await
         .map_err(|_| "configuration validation timed out")?
         .map_err(|e| format!("validation failed: {e}"))??;
-    let replacement = if config.listen != listen {
-        Some(bind(config.listen).await?)
-    } else {
-        None
-    };
+    let replacement = bind_all(&config, listeners).await?;
     Ok((Arc::new(config), replacement))
 }

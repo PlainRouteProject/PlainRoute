@@ -1,7 +1,14 @@
 mod access_log;
+mod acme;
 mod config;
+
 mod control;
+
+mod listeners;
+mod metrics;
+mod policy;
 mod pool;
+mod rules;
 mod runtime;
 mod static_files;
 mod tls;
@@ -29,6 +36,8 @@ struct RequestContext {
     config: Arc<Config>,
     https: bool,
     upstream: Option<pool::Selection>,
+
+    used: usize,
     started: Instant,
 }
 
@@ -44,8 +53,6 @@ impl RequestContext {
 impl ProxyHttp for Plainroute {
     type CTX = RequestContext;
 
-    // Plainroute currently passes content encodings through unchanged.
-    // Skip building Pingora's disabled compression module on every request.
     fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
 
     fn new_ctx(&self) -> Self::CTX {
@@ -53,6 +60,8 @@ impl ProxyHttp for Plainroute {
             config: Arc::clone(&self.config.borrow()),
             https: false,
             upstream: None,
+
+            used: 0,
             started: Instant::now(),
         }
     }
@@ -75,7 +84,12 @@ impl ProxyHttp for Plainroute {
             .as_downstream()
             .digest()
             .is_some_and(|d| d.ssl_digest.is_some());
-        if ctx.config.tls.is_some() && !ctx.https {
+        if !ctx.https
+            && ctx
+                .config
+                .listeners
+                .requires_tls(session.server_addr().and_then(|a| a.as_inet()))
+        {
             session.as_downstream_mut().set_keepalive(None);
             session.respond_error(400).await?;
             return Ok(true);
@@ -88,6 +102,20 @@ impl ProxyHttp for Plainroute {
                 .eq_ignore_ascii_case(authority.as_str().as_bytes())
         {
             session.respond_error(400).await?;
+            return Ok(true);
+        }
+        if let Some(status) = ctx.config.policy.reject(session) {
+            session.as_downstream_mut().set_keepalive(None);
+            session.respond_error(status).await?;
+            return Ok(true);
+        }
+        if !ctx.config.rules.is_empty()
+            && rules::apply(&ctx.config.rules, session, ctx.https).await?
+        {
+            return Ok(true);
+        }
+        if ctx.config.metrics_path.as_deref() == Some(session.req_header().uri.path()) {
+            ctx.config.metrics.serve(&ctx.config, session).await?;
             return Ok(true);
         }
         let host = session
@@ -109,7 +137,9 @@ impl ProxyHttp for Plainroute {
                 return Ok(true);
             }
             // Pin the peer and Host for the entire request, including connection reuse.
-            Target::Proxy(pool) => ctx.upstream = pool.select(),
+            Target::Proxy(pool) => {
+                ctx.upstream = pool.select();
+            }
         }
         if ctx.upstream.is_none() {
             session.respond_error(503).await?;
@@ -156,6 +186,20 @@ impl ProxyHttp for Plainroute {
         Ok(())
     }
 
+    async fn request_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        _end: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if session.response_written().is_some_and(|r| r.status == 101) {
+            return Ok(());
+        }
+        ctx.config
+            .policy
+            .check_chunk(&mut ctx.used, body.as_ref().map_or(0, bytes::Bytes::len))
+    }
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
         let host = session
             .req_header()
@@ -170,6 +214,9 @@ impl ProxyHttp for Plainroute {
             .response_written()
             .map(|header| header.status.as_u16())
             .unwrap_or(0);
+        if ctx.config.metrics_path.is_some() {
+            ctx.config.metrics.record(status, ctx.started.elapsed());
+        }
         let error = error.map(|value| value.etype().as_str()).unwrap_or("-");
         access_log::record(format_args!(
             "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error}",

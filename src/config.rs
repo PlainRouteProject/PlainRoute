@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +12,14 @@ use upstreams::{parse_pool, parse_upstream};
 
 #[derive(Debug)]
 pub struct Config {
-    pub listen: SocketAddr,
+    pub listeners: crate::listeners::Listeners,
+
+    pub policy: crate::policy::Policy,
+    pub rules: Vec<crate::rules::Rule>,
+    pub metrics: Arc<crate::metrics::Metrics>,
+    pub metrics_path: Option<String>,
+
     pub workers: Option<usize>,
-    pub tls: Option<Arc<rustls::ServerConfig>>,
     pub auto_reload: bool,
     pub shutdown_timeout: Duration,
     pub routes: Vec<Route>,
@@ -45,9 +49,14 @@ impl Config {
     }
 
     pub fn load(input: &str, path: &Path, previous: Option<&Self>) -> Result<Self, String> {
-        let mut listen = None;
+        let mut listeners = crate::listeners::Builder::default();
+
+        let mut policy = crate::policy::Policy::default();
+        let mut rules = Vec::new();
+        let mut metrics_path = None;
+
+        let dir = path.parent().unwrap_or(Path::new("."));
         let mut workers = None;
-        let mut tls_files = None;
         let mut auto_reload = None;
         let mut shutdown_timeout = Duration::from_secs(30);
         let mut pools = HashMap::new();
@@ -72,15 +81,22 @@ impl Config {
                     workers =
                         Some(parse_workers(args).map_err(|e| format!("line {line_number}: {e}"))?);
                 }
-                ["tls", cert, key] => {
-                    if tls_files.is_some() {
-                        return Err(format!("line {line_number}: duplicate tls directive"));
-                    }
-                    tls_files = Some((line_number, *cert, *key));
+                ["listen" | "tls" | "sni", ..] => listeners.parse(line_number, &parts)?,
+                ["allow" | "block" | "limit", ..] => policy
+                    .parse(&parts)
+                    .map_err(|e| format!("line {line_number}: {e}"))?,
+                ["rewrite" | "redirect", ..] => rules.push(
+                    crate::rules::Rule::parse(&parts)
+                        .map_err(|e| format!("line {line_number}: {e}"))?,
+                ),
+                ["metrics", p]
+                    if metrics_path.is_none() && p.starts_with('/') && !p.contains('?') =>
+                {
+                    metrics_path = Some((*p).to_owned())
                 }
-                ["tls", ..] => {
+                ["metrics", ..] => {
                     return Err(format!(
-                        "line {line_number}: expected tls <certificate.pem> <key.pem>"
+                        "line {line_number}: expected one metrics /path directive"
                     ));
                 }
                 ["reload", mode] => {
@@ -104,23 +120,9 @@ impl Config {
                     if pools.contains_key(*name) {
                         return Err(format!("line {line_number}: duplicate pool '{name}'"));
                     }
-                    let pool = parse_pool(
-                        &mut lines,
-                        name,
-                        line_number,
-                        path.parent().unwrap_or(Path::new(".")),
-                    )?;
+                    let pool = parse_pool(&mut lines, name, line_number, dir)?;
                     let old = previous.and_then(|config| config.pools.get(*name));
                     pools.insert((*name).to_owned(), pool.reuse(old));
-                }
-                ["listen", address] => {
-                    if listen.is_some() {
-                        return Err(format!("line {line_number}: duplicate listen directive"));
-                    }
-                    let address = address.parse::<SocketAddr>().map_err(|_| {
-                        format!("line {line_number}: listen must be an IP address and port")
-                    })?;
-                    listen = Some(address);
                 }
                 ["timeout", kind, value] => {
                     let timeout = match *kind {
@@ -144,8 +146,10 @@ impl Config {
                 ["route", host, path_prefix, "->", target @ ..] => {
                     validate_host(host)
                         .map_err(|message| format!("line {line_number}: {message}"))?;
-                    if !path_prefix.starts_with('/') {
-                        return Err(format!("line {line_number}: route path must start with /"));
+                    if !path_prefix.starts_with('/') || path_prefix.contains('?') {
+                        return Err(format!(
+                            "line {line_number}: expected a /path without a query"
+                        ));
                     }
                     let key = (host.to_ascii_lowercase(), *path_prefix);
                     if !seen.insert(key) {
@@ -155,13 +159,17 @@ impl Config {
                 }
                 _ => {
                     return Err(format!(
-                        "line {line_number}: expected listen, workers, tls, reload, timeout, pool, or route directive"
+                        "line {line_number}: unknown or malformed directive '{0}'",
+                        parts[0]
                     ));
                 }
             }
         }
 
-        let listen = listen.ok_or("missing listen directive")?;
+        let listeners = listeners.build(dir, previous.map(|c| &c.listeners))?;
+        policy.inherit(previous.map(|c| &c.policy));
+        crate::rules::validate(&rules)?;
+        let metrics = previous.map(|c| c.metrics.clone()).unwrap_or_default();
         let workers = workers.flatten();
         if previous.is_some_and(|old| old.workers != workers) {
             return Err("changing workers requires a restart".to_owned());
@@ -169,7 +177,6 @@ impl Config {
         if pending.is_empty() {
             return Err("at least one route is required".to_owned());
         }
-        let dir = path.parent().unwrap_or(Path::new("."));
         let mut routes = Vec::with_capacity(pending.len());
         for (line, host, path, target) in pending {
             let target = parse_target(&target, dir, &pools)
@@ -180,18 +187,15 @@ impl Config {
                 target,
             });
         }
-        let tls = if let Some((line, cert, key)) = tls_files {
-            Some(
-                crate::tls::load(&dir.join(cert), &dir.join(key))
-                    .map_err(|error| format!("line {line}: TLS {error}"))?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
-            listen,
+            listeners,
             workers,
-            tls,
+
+            policy,
+            rules,
+            metrics,
+            metrics_path,
+
             auto_reload: auto_reload.unwrap_or(false),
             shutdown_timeout,
             routes,
@@ -258,7 +262,7 @@ fn valid_pool_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-fn parse_duration(value: &str, field: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration(value: &str, field: &str) -> Result<Duration, String> {
     let invalid = || format!("{field} must be a positive duration such as 500ms or 5s");
     let (amount, millis) = if let Some(amount) = value.strip_suffix("ms") {
         (amount, true)

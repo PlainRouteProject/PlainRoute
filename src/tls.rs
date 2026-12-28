@@ -1,16 +1,47 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pingora::listeners::tls::Acceptor;
 use pingora::protocols::l4::stream::Stream;
+use pingora::protocols::{ALPN, Ssl};
 use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use rustls::server::ParsedCertificate;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-pub fn load(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>, String> {
+#[derive(Debug, Default)]
+pub struct Certificates {
+    pub default: Option<Arc<CertifiedKey>>,
+    pub by_name: HashMap<String, Arc<CertifiedKey>>,
+    pub auto: Option<Arc<crate::acme::Resolver>>,
+}
+
+impl ResolvesServerCert for Certificates {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if rustls_acme::is_tls_alpn_challenge(&hello) {
+            return self.auto.as_ref()?.resolve(hello);
+        }
+        if let Some(name) = hello.server_name()
+            && let Some(key) = self.by_name.get(&name.to_ascii_lowercase())
+        {
+            return Some(Arc::clone(key));
+        }
+        self.auto
+            .as_ref()
+            .and_then(|auto| auto.resolve(hello))
+            .or_else(|| self.default.clone())
+    }
+}
+
+pub fn load(
+    cert_path: &Path,
+    key_path: &Path,
+    name: Option<&str>,
+) -> Result<Arc<CertifiedKey>, String> {
     let chain = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| format!("cannot read certificate {}: {e}", cert_path.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -21,6 +52,13 @@ pub fn load(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>, Stri
     for cert in &chain {
         ParsedCertificate::try_from(cert)
             .map_err(|_| format!("invalid certificate in {}", cert_path.display()))?;
+    }
+    if let Some(name) = name {
+        let host = ServerName::try_from(name).map_err(|_| format!("invalid name {name}"))?;
+        let leaf =
+            ParsedCertificate::try_from(&chain[0]).map_err(|_| "invalid leaf certificate")?;
+        rustls::client::verify_server_name(&leaf, &host)
+            .map_err(|_| format!("certificate {} does not cover {name}", cert_path.display()))?;
     }
 
     // PEM parse errors can include the offending bytes. Keep them out of logs.
@@ -37,19 +75,31 @@ pub fn load(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>, Stri
     pingora::tls::install_default_crypto_provider();
     let provider = rustls::crypto::CryptoProvider::get_default()
         .ok_or("could not initialize the TLS provider")?;
-    let mut config = ServerConfig::builder_with_provider(Arc::clone(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("protocol configuration failed: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
+    CertifiedKey::from_der(chain, key, provider)
+        .map(Arc::new)
         .map_err(|e| {
             format!(
                 "invalid certificate or private key ({} and {}): {e}",
                 cert_path.display(),
                 key_path.display()
             )
-        })?;
+        })
+}
+
+pub fn server(certificates: Certificates) -> Result<Arc<ServerConfig>, String> {
+    pingora::tls::install_default_crypto_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .ok_or("could not initialize the TLS provider")?;
+    let auto = certificates.auto.is_some();
+    let mut config = ServerConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("protocol configuration failed: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(certificates));
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    if auto {
+        config.alpn_protocols.push(b"acme-tls/1".to_vec());
+    }
     Ok(Arc::new(config))
 }
 
@@ -62,6 +112,9 @@ pub async fn accept(
         _ = shutdown.changed() => None,
         result = timeout(Duration::from_secs(10), acceptor.tls_handshake(stream)) => {
             match result {
+                // TLS-ALPN-01 only needs the handshake. Never route challenge
+                // sessions into the HTTP application.
+                Ok(Ok(stream)) if matches!(stream.selected_alpn_proto(), Some(ALPN::Custom(_))) => None,
                 Ok(Ok(stream)) => Some(Box::new(stream)),
                 Ok(Err(_)) | Err(_) => None,
             }

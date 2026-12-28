@@ -88,6 +88,7 @@ impl Workers {
         tls: Option<Arc<Acceptor>>,
         mut shutdown: watch::Receiver<bool>,
         clients: &mut JoinSet<()>,
+        permit: crate::policy::Permit,
     ) -> io::Result<()> {
         let worker = &self.workers[self.next];
         self.next = (self.next + 1) % self.workers.len();
@@ -96,6 +97,7 @@ impl Workers {
         let socket = socket.into_std()?;
         clients.spawn_on(
             async move {
+                let _permit = permit;
                 let mut stream = match register(socket, peer) {
                     Ok(stream) => stream,
                     Err(e) => {
