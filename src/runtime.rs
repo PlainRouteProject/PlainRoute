@@ -3,24 +3,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pingora::apps::ServerApp;
 use pingora::listeners::tls::Acceptor;
-use pingora::protocols::l4::listener::Listener;
-use pingora::proxy::{HttpProxy, http_proxy};
-use pingora::server::configuration::ServerConf;
-use pingora::services::listening::Service;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::Plainroute;
+mod workers;
 use crate::config::Config;
 use crate::control::{self, Request};
 use crate::pool::HealthChecks;
+use workers::Workers;
 
 struct BoundListener {
-    socket: Listener,
+    socket: TcpListener,
     addr: SocketAddr,
 }
 
@@ -33,10 +29,7 @@ async fn bind(addr: SocketAddr) -> Result<BoundListener, String> {
     let addr = tcp
         .local_addr()
         .map_err(|e| format!("cannot read listener address: {e}"))?;
-    Ok(BoundListener {
-        socket: Listener::from(tcp),
-        addr,
-    })
+    Ok(BoundListener { socket: tcp, addr })
 }
 
 pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), String> {
@@ -50,11 +43,13 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
     let mut listener = bind(config.listen).await?;
     let mut checks = HealthChecks::new();
     checks.update(&config.pools);
+    let count = config.workers.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+    });
     let (active, config) = watch::channel(Arc::new(config));
-    let proxy = Arc::new(http_proxy(
-        &Arc::new(ServerConf::default()),
-        Plainroute { config },
-    ));
+    let mut workers = Workers::start(count, config)?;
     let (shutdown, shutdown_rx) = watch::channel(false);
     let mut clients = JoinSet::new();
     let signal = termination_signal();
@@ -69,7 +64,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
                 break None;
             }
             change = changes.next(&current) => change,
-            _ = accept_clients(&listener.socket, &current, &proxy, &shutdown_rx, &mut clients) => unreachable!(),
+            _ = accept_clients(&listener.socket, &current, &mut workers, &shutdown_rx, &mut clients) => unreachable!(),
         };
         match change {
             Change::Stop(request) => break Some(request),
@@ -97,7 +92,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
     drop(checks);
     drop(changes);
     shutdown.send_replace(true);
-    proxy.cleanup().await;
+    workers.cleanup().await;
     let limit = active.borrow().shutdown_timeout;
     eprintln!("shutdown started: draining connections for up to {limit:?}");
     let acknowledge = async {
@@ -127,9 +122,9 @@ async fn drain(mut clients: JoinSet<()>, limit: Duration) {
 }
 
 async fn accept_clients(
-    listener: &Listener,
+    listener: &TcpListener,
     config: &Config,
-    proxy: &Arc<HttpProxy<Plainroute>>,
+    workers: &mut Workers,
     shutdown: &watch::Receiver<bool>,
     clients: &mut JoinSet<()>,
 ) {
@@ -145,25 +140,10 @@ async fn accept_clients(
                 }
             }
             result = listener.accept() => match result {
-                Ok(mut stream) => {
-                    if let Err(e) = stream.set_nodelay() {
-                        eprintln!("TCP_NODELAY failed: {e}");
+                Ok((socket, peer)) => {
+                    if let Err(e) = workers.dispatch(socket, peer, tls.clone(), shutdown.clone(), clients) {
+                        eprintln!("cannot dispatch connection: {e}");
                     }
-                    let tls = tls.clone();
-                    let proxy = Arc::clone(proxy);
-                    let mut shutdown = shutdown.clone();
-                    clients.spawn(async move {
-                        let stream: pingora::protocols::Stream = match tls {
-                            Some(acceptor) => {
-                                let Some(tls) = crate::tls::accept(&acceptor, stream, &mut shutdown).await else {
-                                    return;
-                                };
-                                tls
-                            }
-                            None => Box::new(stream),
-                        };
-                        Service::handle_event(stream, proxy, shutdown).await;
-                    });
                 }
                 Err(e) => {
                     eprintln!("accept failed: {e}");

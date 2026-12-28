@@ -18,6 +18,20 @@ The timeout directives are optional and accept positive values in milliseconds (
 
 Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection.
 
+## Performance and workers
+
+Plainroute distributes new connections across workers in round-robin order. Each connection stays on one worker, which reuses its own pool of upstream connections. Workers share routing updates, load balancing and health state. A keep-alive client sees new routes on its next request after a reload.
+
+The default `workers auto` uses the available logical CPU count, up to eight workers. To choose a count explicitly, add one line at the top level of the configuration.
+
+```text
+workers 4
+```
+
+Use an integer from 1 to 256. Changing this setting requires a restart. A reload that changes it leaves the entire running configuration in place.
+
+Each worker writes access logs to stdout in batches of about 16 KiB, on a 100 ms timer and during graceful shutdown. Lines from different workers can appear out of order. An abrupt process exit can lose buffered lines.
+
 ## HTTPS
 
 Add one `tls` line to serve HTTPS on the configured address. Plainroute terminates TLS and forwards requests to HTTP backends. Omit the line to serve plain HTTP.
@@ -136,4 +150,8 @@ The Docker `run` command uses `plainroute.docker.conf`, publishes port 8080 on t
 
 For a quick local test, start a backend on port 3000 and send a request with `Host: example.test` to port 8080. The supplied configuration uses the loopback interface, so it is not exposed on other network interfaces.
 
-This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads. Automatic certificate issuance and static-file serving are future work.
+This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads.
+
+## Roadmap
+
+Static file serving is next. See the [Plainroute roadmap](ROADMAP.md) for completed phases, planned features and their dependencies.

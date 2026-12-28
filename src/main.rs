@@ -1,3 +1,4 @@
+mod access_log;
 mod config;
 mod control;
 mod pool;
@@ -41,6 +42,10 @@ impl RequestContext {
 #[async_trait]
 impl ProxyHttp for Plainroute {
     type CTX = RequestContext;
+
+    // Plainroute currently passes content encodings through unchanged.
+    // Skip building Pingora's disabled compression module on every request.
+    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
 
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
@@ -143,17 +148,13 @@ impl ProxyHttp for Plainroute {
             .response_written()
             .map(|header| header.status.as_u16())
             .unwrap_or(0);
-        let upstream = ctx
-            .upstream
-            .as_ref()
-            .map(|server| server.addr.to_string())
-            .unwrap_or_else(|| "-".to_owned());
         let error = error.map(|value| value.etype().as_str()).unwrap_or("-");
-        println!(
-            "access method={} host={host:?} path={path:?} status={status} upstream={upstream} duration_ms={} error={error}",
+        access_log::record(format_args!(
+            "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error}",
             session.req_header().method,
+            access_log::Peer(ctx.upstream.as_ref().map(|server| server.addr)),
             ctx.started.elapsed().as_millis()
-        );
+        ));
     }
 
     async fn fail_to_proxy(
@@ -234,8 +235,7 @@ fn run() -> std::result::Result<(), String> {
         return Ok(());
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start runtime: {e}"))?;

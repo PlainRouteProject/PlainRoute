@@ -23,3 +23,6 @@ nix = { version = "0.31", features = ["signal"] }
 # native dependencies use the regular C runtime on Windows MSVC.
 [profile.dev.package.libz-ng-sys]
 opt-level = 1
+
+[profile.release]
+lto = "thin"

@@ -12,6 +12,7 @@ use crate::pool::{HealthCheck, Pool, Upstream};
 #[derive(Debug)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub workers: Option<usize>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub auto_reload: bool,
     pub shutdown_timeout: Duration,
@@ -37,6 +38,7 @@ impl Config {
 
     pub fn load(input: &str, path: &Path, previous: Option<&Self>) -> Result<Self, String> {
         let mut listen = None;
+        let mut workers = None;
         let mut tls_files = None;
         let mut auto_reload = None;
         let mut shutdown_timeout = Duration::from_secs(30);
@@ -55,6 +57,13 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["workers", args @ ..] => {
+                    if workers.is_some() {
+                        return Err(format!("line {line_number}: duplicate workers directive"));
+                    }
+                    workers =
+                        Some(parse_workers(args).map_err(|e| format!("line {line_number}: {e}"))?);
+                }
                 ["tls", cert, key] => {
                     if tls_files.is_some() {
                         return Err(format!("line {line_number}: duplicate tls directive"));
@@ -133,13 +142,17 @@ impl Config {
                 }
                 _ => {
                     return Err(format!(
-                        "line {line_number}: expected listen, tls, reload, timeout, pool, or route directive"
+                        "line {line_number}: expected listen, workers, tls, reload, timeout, pool, or route directive"
                     ));
                 }
             }
         }
 
         let listen = listen.ok_or("missing listen directive")?;
+        let workers = workers.flatten();
+        if previous.is_some_and(|old| old.workers != workers) {
+            return Err("changing workers requires a restart".to_owned());
+        }
         if pending.is_empty() {
             return Err("at least one route is required".to_owned());
         }
@@ -171,6 +184,7 @@ impl Config {
         };
         Ok(Self {
             listen,
+            workers,
             tls,
             auto_reload: auto_reload.unwrap_or(false),
             shutdown_timeout,
@@ -193,6 +207,18 @@ impl Config {
             })
             .max_by_key(|(_, route)| (route.host != "*", route.path_prefix.len()))
             .map(|(index, _)| index)
+    }
+}
+
+fn parse_workers(args: &[&str]) -> Result<Option<usize>, &'static str> {
+    let count = match args {
+        ["auto"] => return Ok(None),
+        [value] => value.parse::<usize>().ok(),
+        _ => None,
+    };
+    match count {
+        Some(n @ 1..=256) => Ok(Some(n)),
+        _ => Err("expected workers auto or a number from 1 to 256"),
     }
 }
 
@@ -450,6 +476,32 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "line 3: duplicate route");
+    }
+
+    #[test]
+    fn workers_default_to_auto_and_accept_explicit_limits() {
+        let base = "listen 127.0.0.1:8080\nroute * / -> http://127.0.0.1:3000\n";
+        assert_eq!(Config::parse(base).unwrap().workers, None);
+        assert_eq!(
+            Config::parse(&format!("{base}workers auto"))
+                .unwrap()
+                .workers,
+            None
+        );
+        for n in [1, 8, 256] {
+            let conf = Config::parse(&format!("{base}workers {n}")).unwrap();
+            assert_eq!(conf.workers, Some(n));
+        }
+        for bad in [
+            "workers",
+            "workers auto 2",
+            "workers -1",
+            "workers 0",
+            "workers 257",
+        ] {
+            let err = Config::parse(&format!("{base}{bad}")).unwrap_err();
+            assert!(err.starts_with("line 3: expected workers"), "{err}");
+        }
     }
 
     #[test]

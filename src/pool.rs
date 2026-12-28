@@ -34,15 +34,11 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(servers: Vec<Upstream>, health: Option<HealthCheck>) -> Self {
-        let ready = if health.is_some() {
-            Vec::new()
-        } else {
-            (0..servers.len()).collect()
-        };
         Self {
             servers: servers.into_iter().map(Arc::new).collect(),
             health,
-            ready: RwLock::new(ready),
+            // Only pools with active probes need a mutable set of ready servers.
+            ready: RwLock::new(Vec::new()),
             next: AtomicUsize::new(0),
         }
     }
@@ -75,6 +71,17 @@ impl Pool {
     }
 
     pub fn select(&self) -> Option<Arc<Upstream>> {
+        // The membership of an unchecked pool is immutable until reload.
+        if self.health.is_none() {
+            return match self.servers.as_slice() {
+                [] => None,
+                [only] => Some(Arc::clone(only)),
+                servers => {
+                    let index = self.next.fetch_add(1, Ordering::Relaxed) % servers.len();
+                    Some(Arc::clone(&servers[index]))
+                }
+            };
+        }
         let ready = self.ready.read().unwrap_or_else(|err| err.into_inner());
         if ready.is_empty() {
             return None;

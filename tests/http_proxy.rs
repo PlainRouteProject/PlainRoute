@@ -298,6 +298,68 @@ fn get<S: Read + Write>(client: &mut BufReader<S>, path: &str) -> Message {
 }
 
 #[test]
+fn worker_count_is_validated_and_restart_only() {
+    let server = TestServer::start("ok", 200);
+    let proxy = Proxy::start(server.port, "workers 3\n");
+    let route = format!("route example.test / -> http://127.0.0.1:{}", server.port);
+    for bad in [
+        "workers 0",
+        "workers 257",
+        "workers many",
+        "workers 3\nworkers auto",
+    ] {
+        proxy.rewrite(0, &format!("{bad}\n{route}"));
+        let err = proxy.control("check", false);
+        assert!(err.contains("workers") && err.contains("line"), "{err}");
+    }
+    proxy.rewrite(0, &format!("workers 2\n{route}"));
+    proxy.control("check", true);
+    let err = proxy.control("reload", false);
+    assert!(err.contains("restart"), "{err}");
+    assert_eq!(get(&mut connect(proxy.port), "/").body, b"ok");
+    proxy.rewrite(0, &format!("workers 3\n{route}"));
+    proxy.control("reload", true);
+    proxy.rewrite(0, &format!("workers auto\n{route}"));
+    proxy.control("check", true);
+}
+
+#[test]
+fn workers_share_reload_and_flush_every_access_line_on_stop() {
+    let a = TestServer::start("a", 200);
+    let b = TestServer::start("b", 200);
+    let mut proxy = Proxy::start(a.port, "workers 3\n");
+    let mut clients: Vec<_> = (0..12).map(|_| connect(proxy.port)).collect();
+    for client in &mut clients {
+        assert_eq!(get(client, "/before").body, b"a");
+    }
+    proxy.rewrite(
+        0,
+        &format!(
+            "workers 3\nroute example.test / -> http://127.0.0.1:{}",
+            b.port
+        ),
+    );
+    proxy.control("reload", true);
+    for client in &mut clients {
+        assert_eq!(get(client, "/after").body, b"b");
+    }
+    proxy.control("stop", true);
+    proxy.wait_for_exit();
+    let logs = proxy.stdout();
+    for path in ["/before", "/after"] {
+        let marker = format!("path=\"{path}\" status=200");
+        assert_eq!(
+            logs.lines()
+                .filter(|l| l.starts_with("access method=GET ") && l.contains(&marker))
+                .count(),
+            12,
+            "{logs}"
+        );
+    }
+    assert!(!proxy.stderr().contains("shutdown timeout"));
+}
+
+#[test]
 fn reload_updates_keepalive_and_rejects_bad_config() {
     let a = TestServer::start("a", 200);
     let b = TestServer::start("b", 200);
@@ -649,13 +711,18 @@ fn forwards_body_headers_and_sequential_requests() {
     );
     assert!(unmatched.first_line.contains(" 404 "));
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !proxy.stdout().contains("status=404") && Instant::now() < deadline {
+    // Separate connections may be logged by different workers in either order.
+    while proxy.stdout().matches("access method=").count() < 3 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     let logs = proxy.stdout();
-    assert!(logs.contains("method=POST"), "{logs}");
-    assert!(logs.contains("status=200"), "{logs}");
-    assert!(logs.contains("status=404"), "{logs}");
+    for expected in [
+        r#"method=POST host="example.test" path="/api/echo" status=200"#,
+        r#"method=GET host="example.test" path="/next" status=200"#,
+        r#"method=GET host="unknown.test" path="/" status=404 upstream=-"#,
+    ] {
+        assert_eq!(logs.matches(expected).count(), 1, "{logs}");
+    }
 }
 
 #[test]
