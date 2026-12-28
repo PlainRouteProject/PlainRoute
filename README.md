@@ -1,6 +1,6 @@
 # Plainroute
 
-Plainroute is a Rust HTTP and HTTPS reverse proxy with a small, readable configuration format.
+Plainroute is a Rust HTTP and HTTPS reverse proxy and static file server with a small, readable configuration format.
 
 ```text
 listen 127.0.0.1:8080
@@ -17,6 +17,40 @@ The most specific host and then the longest matching path win. A path `/api` mat
 The timeout directives are optional and accept positive values in milliseconds (`500ms`) or seconds (`5s`). Defaults are 5 seconds for upstream connection and 30 seconds each for upstream reads and writes. Upstream connection failures return 502; upstream timeouts return 504 when a response has not already started. Each completed request writes an access line with method, host, path, status, upstream, duration, and error type.
 
 Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection.
+
+## Static files
+
+Point a route at a directory to serve a website. Plainroute resolves relative paths from the configuration file's directory. Absolute paths also work. Both forms must be free of spaces and `#`.
+
+```text
+listen 127.0.0.1:8080
+route * / -> static ./public
+```
+
+Try [plainroute.static.conf](plainroute.static.conf) with the included [example site](public/index.html). Run `cargo run --locked -- run plainroute.static.conf` and open [http://127.0.0.1:8080/](http://127.0.0.1:8080/). The example runs without a backend.
+
+To serve a single-page application alongside an API, add `spa` to the website route.
+
+```text
+listen 127.0.0.1:8080
+route example.test /api -> http://127.0.0.1:3000
+route example.test / -> static ./dist spa
+```
+
+| Request | Result |
+| --- | --- |
+| `/api/users` | The more specific API route wins, even if the backend returns an error. |
+| `/assets/app.js?v=2` | Serve `dist/assets/app.js`. A missing asset returns `404`. |
+| `/orders/42` | Serve `dist/index.html` if this extensionless path is missing and `spa` is enabled. |
+| `/guide/` | Serve `dist/guide/index.html` for an existing directory, or return `404` if it has no index. |
+
+For a subdirectory mount, `route * /docs -> static ./manual` maps `/docs/start.html` to `manual/start.html`. If `manual/index.html` exists, `/docs` redirects to `/docs/` with status `308`, preserving the query string so relative links resolve inside the directory. Virtual SPA paths keep their original URL.
+
+Website routes use the same host and prefix matching rules as proxy routes. Static routes strip their matched prefix. Proxy routes still forward the original path and query.
+
+Plainroute accepts `GET` and `HEAD`, sets the MIME type from the file extension and uses `application/octet-stream` for unknown types. Other methods return `405`. It streams regular files, never lists directories, and rejects hidden path components, parent traversal and encoded separators. Use a dedicated public directory. Keep configuration files, keys and private data outside it.
+
+The `check` and `reload` commands open each configured root. The optional `spa` flag also requires a readable root `index.html`. An invalid reload keeps the previous routes. Changes to individual files take effect on the next request. Reload after replacing the directory itself.
 
 ## Performance and workers
 
@@ -154,4 +188,4 @@ This version accepts one `listen` address and HTTP upstreams. It resolves each u
 
 ## Roadmap
 
-Static file serving is next. See the [Plainroute roadmap](ROADMAP.md) for completed phases, planned features and their dependencies.
+Request limits are next. See the [Plainroute roadmap](ROADMAP.md) for completed phases, planned features and their dependencies.

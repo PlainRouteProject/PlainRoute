@@ -1,6 +1,6 @@
 # Plainroute roadmap
 
-**Next up is phase 7, static file serving.** The [README](README.md) describes the configuration supported today.
+**Next up is phase 8, request limits.** The [README](README.md) describes the configuration supported today.
 
 ## Completed
 
@@ -13,6 +13,7 @@
 | 5 | Hot reload and graceful shutdown |
 | 6 | HTTPS termination and certificate rotation on reload |
 | 6.5 | Configurable workers, per-worker connection pools, batched access logs and ThinLTO release builds |
+| 7 | [Static file serving](README.md#static-files) with directory indexes, MIME types, confined file access and opt-in SPA fallback alongside API routes |
 
 ### Phase 6.5 — Proxy performance
 
@@ -36,7 +37,6 @@ Keep existing configurations working. For each new setting, include a short exam
 
 | Phase | Feature | What to verify |
 | --- | --- | --- |
-| 7 | Static file serving | Serve index files with the correct MIME type. Keep file access inside the configured root and let API routes take precedence over an optional SPA fallback. |
 | 8 | Request limits | Enforce request rates, concurrent connection limits and maximum request body sizes. Test each limit at its boundary. |
 | 9 | Compression and caching | Negotiate gzip or Brotli, keep cached variants separate and respect cache directives and expiry. |
 | 10 | Monitoring and metrics | Expose Prometheus metrics for request counts, response status, latency and upstream health. |

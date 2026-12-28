@@ -8,6 +8,7 @@ use pingora::http::RequestHeader;
 use url::Url;
 
 use crate::pool::{HealthCheck, Pool, Upstream};
+use crate::static_files::Site;
 
 #[derive(Debug)]
 pub struct Config {
@@ -27,7 +28,13 @@ pub struct Config {
 pub struct Route {
     pub host: String,
     pub path_prefix: String,
-    pub pool: Arc<Pool>,
+    pub target: Target,
+}
+
+#[derive(Debug)]
+pub enum Target {
+    Proxy(Arc<Pool>),
+    Static(Site),
 }
 
 impl Config {
@@ -128,7 +135,7 @@ impl Config {
                     }
                     *timeout = duration;
                 }
-                ["route", host, path_prefix, "->", upstream] => {
+                ["route", host, path_prefix, "->", target @ ..] => {
                     validate_host(host)
                         .map_err(|message| format!("line {line_number}: {message}"))?;
                     if !path_prefix.starts_with('/') {
@@ -138,7 +145,7 @@ impl Config {
                     if !seen.insert(key) {
                         return Err(format!("line {line_number}: duplicate route"));
                     }
-                    pending.push((line_number, *host, *path_prefix, *upstream));
+                    pending.push((line_number, *host, *path_prefix, target.to_vec()));
                 }
                 _ => {
                     return Err(format!(
@@ -156,25 +163,18 @@ impl Config {
         if pending.is_empty() {
             return Err("at least one route is required".to_owned());
         }
+        let dir = path.parent().unwrap_or(Path::new("."));
         let mut routes = Vec::with_capacity(pending.len());
         for (line, host, path, target) in pending {
-            let pool = if valid_pool_name(target) {
-                pools
-                    .get(target)
-                    .cloned()
-                    .ok_or_else(|| format!("line {line}: unknown pool '{target}'"))?
-            } else {
-                let server = parse_upstream(target).map_err(|err| format!("line {line}: {err}"))?;
-                Arc::new(Pool::new(vec![server], None))
-            };
+            let target = parse_target(&target, dir, &pools)
+                .map_err(|message| format!("line {line}: {message}"))?;
             routes.push(Route {
                 host: host.to_ascii_lowercase(),
                 path_prefix: path.to_owned(),
-                pool,
+                target,
             });
         }
         let tls = if let Some((line, cert, key)) = tls_files {
-            let dir = path.parent().unwrap_or(Path::new("."));
             Some(
                 crate::tls::load(&dir.join(cert), &dir.join(key))
                     .map_err(|error| format!("line {line}: TLS {error}"))?,
@@ -207,6 +207,27 @@ impl Config {
             })
             .max_by_key(|(_, route)| (route.host != "*", route.path_prefix.len()))
             .map(|(index, _)| index)
+    }
+}
+
+fn parse_target(
+    args: &[&str],
+    dir: &Path,
+    pools: &HashMap<String, Arc<Pool>>,
+) -> Result<Target, String> {
+    match args {
+        ["static", root] | ["static", root, "spa"] => {
+            Site::open(&dir.join(root), args.len() == 3).map(Target::Static)
+        }
+        // A single name can still refer to a pre-existing pool called "static".
+        [name] if pools.contains_key(*name) => Ok(Target::Proxy(Arc::clone(&pools[*name]))),
+        ["static", ..] => Err("expected static <directory> [spa]".to_owned()),
+        [name] if valid_pool_name(name) => Err(format!("unknown pool '{name}'")),
+        [url] => Ok(Target::Proxy(Arc::new(Pool::new(
+            vec![parse_upstream(url)?],
+            None,
+        )))),
+        _ => Err("expected a pool, http:// upstream, or static <directory> [spa]".to_owned()),
     }
 }
 

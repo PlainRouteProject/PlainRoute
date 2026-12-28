@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod static_files;
 mod tls;
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -134,6 +135,7 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = fs::remove_dir_all(self.directory.join("site"));
         for name in [
             "plainroute.conf",
             "stdout.log",
@@ -153,7 +155,7 @@ struct Message {
     body: Vec<u8>,
 }
 
-fn read_message(reader: &mut impl BufRead) -> Message {
+fn read_headers(reader: &mut impl BufRead) -> (String, HashMap<String, String>) {
     let mut first_line = String::new();
     reader.read_line(&mut first_line).unwrap();
     assert!(
@@ -170,6 +172,11 @@ fn read_message(reader: &mut impl BufRead) -> Message {
         let (name, value) = line.split_once(':').expect("valid HTTP header");
         headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
+    (first_line, headers)
+}
+
+fn read_message(reader: &mut impl BufRead) -> Message {
+    let (first_line, headers) = read_headers(reader);
     let length = headers
         .get("content-length")
         .map(|value| value.parse::<usize>().unwrap())

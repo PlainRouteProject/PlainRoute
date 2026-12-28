@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod pool;
 mod runtime;
+mod static_files;
 mod tls;
 
 use std::env;
@@ -16,7 +17,7 @@ use async_trait::async_trait;
 use pingora::prelude::*;
 use pingora::proxy::FailToProxy;
 
-use config::Config;
+use config::{Config, Target};
 use pool::Upstream;
 use tokio::sync::watch;
 
@@ -90,8 +91,15 @@ impl ProxyHttp for Plainroute {
             session.respond_error(404).await?;
             return Ok(true);
         };
-        // Pin the peer and Host for the entire request, including connection reuse.
-        ctx.upstream = ctx.config.routes[index].pool.select();
+        let route = &ctx.config.routes[index];
+        match &route.target {
+            Target::Static(site) => {
+                site.serve(session, &route.path_prefix).await?;
+                return Ok(true);
+            }
+            // Pin the peer and Host for the entire request, including connection reuse.
+            Target::Proxy(pool) => ctx.upstream = pool.select(),
+        }
         if ctx.upstream.is_none() {
             session.respond_error(503).await?;
             return Ok(true);

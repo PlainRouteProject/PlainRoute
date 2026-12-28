@@ -45,6 +45,25 @@ fn https(port: u16, pair: &CertifiedKey) -> BufReader<StreamOwned<ClientConnecti
 }
 
 #[test]
+fn serves_static_files_and_spa_routes_over_https() {
+    let pair = identity();
+    let proxy = Proxy::with_files(
+        &format!("{TLS}\nroute example.test / -> static site spa"),
+        |dir| {
+            install(dir, &pair);
+            fs::create_dir(dir.join("site")).unwrap();
+            fs::write(dir.join("site/index.html"), "secure page").unwrap();
+            fs::write(dir.join("site/data.json"), "{}").unwrap();
+        },
+    );
+    let mut client = https(proxy.port, &pair);
+    assert_eq!(get(&mut client, "/orders/42").body, b"secure page");
+    let response = get(&mut client, "/data.json");
+    assert_eq!(response.headers["content-type"], "application/json");
+    assert_eq!(response.body, b"{}");
+}
+
+#[test]
 fn terminates_https_and_rejects_plaintext() {
     let server = TestServer::start("ok", 200);
     let pair = identity();
