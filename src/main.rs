@@ -1,9 +1,9 @@
 mod access_log;
 mod acme;
 mod config;
-
+mod content;
 mod control;
-
+mod http3;
 mod listeners;
 mod metrics;
 mod policy;
@@ -36,7 +36,7 @@ struct RequestContext {
     config: Arc<Config>,
     https: bool,
     upstream: Option<pool::Selection>,
-
+    content: content::Exchange,
     used: usize,
     started: Instant,
 }
@@ -53,6 +53,7 @@ impl RequestContext {
 impl ProxyHttp for Plainroute {
     type CTX = RequestContext;
 
+    // Compression is negotiated by the content filters below.
     fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
 
     fn new_ctx(&self) -> Self::CTX {
@@ -60,7 +61,7 @@ impl ProxyHttp for Plainroute {
             config: Arc::clone(&self.config.borrow()),
             https: false,
             upstream: None,
-
+            content: Default::default(),
             used: 0,
             started: Instant::now(),
         }
@@ -133,11 +134,19 @@ impl ProxyHttp for Plainroute {
         let route = &ctx.config.routes[index];
         match &route.target {
             Target::Static(site) => {
-                site.serve(session, &route.path_prefix).await?;
+                site.serve(session, &route.path_prefix, &ctx.config.content, ctx.https)
+                    .await?;
                 return Ok(true);
             }
             // Pin the peer and Host for the entire request, including connection reuse.
             Target::Proxy(pool) => {
+                if ctx
+                    .content
+                    .proxy(session, &ctx.config.content, ctx.https)
+                    .await?
+                {
+                    return Ok(true);
+                }
                 ctx.upstream = pool.select();
             }
         }
@@ -200,7 +209,27 @@ impl ProxyHttp for Plainroute {
             .policy
             .check_chunk(&mut ctx.used, body.as_ref().map_or(0, bytes::Bytes::len))
     }
+    async fn response_filter(
+        &self,
+        session: &mut Session,
+        resp: &mut pingora::http::ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        ctx.content.header(resp)?;
+        http3::advertise(&ctx.config.content, session, resp)
+    }
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        end: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<std::time::Duration>> {
+        ctx.content.body(body, end)?;
+        Ok(None)
+    }
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
+        ctx.content.finish(error.is_none());
         let host = session
             .req_header()
             .headers

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 const TLS: &str = "tls cert.pem key.pem";
 
+mod http3;
 mod listeners;
 
 fn identity() -> CertifiedKey {

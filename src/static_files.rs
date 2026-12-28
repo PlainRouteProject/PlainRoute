@@ -9,6 +9,8 @@ use pingora::http::ResponseHeader;
 use pingora::prelude::*;
 use tokio::io::AsyncReadExt;
 
+use crate::content::{Content, Exchange};
+
 const INDEX: &str = "index.html";
 const CHUNK: u64 = 64 * 1024;
 
@@ -22,6 +24,8 @@ struct Asset {
     file: std::fs::File,
     len: u64,
     mime: &'static str,
+    modified: Option<std::time::SystemTime>,
+    index: bool,
 }
 
 enum Lookup {
@@ -49,7 +53,13 @@ impl Site {
         Ok(site)
     }
 
-    pub async fn serve(&self, session: &mut Session, prefix: &str) -> Result<()> {
+    pub async fn serve(
+        &self,
+        session: &mut Session,
+        prefix: &str,
+        content: &Content,
+        https: bool,
+    ) -> Result<()> {
         // A local response never reads or forwards a request body.
         if !session.as_downstream_mut().is_body_empty() {
             session.as_downstream_mut().set_keepalive(None);
@@ -99,15 +109,32 @@ impl Site {
             Err(e) => return Err(Error::because(InternalError, "cannot open static file", e)),
         };
 
+        // A hit still requires successful path resolution and a readable file.
+        let mut exchange = Exchange::default();
+        if exchange
+            .file(
+                session,
+                content,
+                https,
+                asset.modified,
+                asset.len,
+                asset.index,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         let mut response = ResponseHeader::build(200, Some(3))?;
         response.insert_header("Content-Type", asset.mime)?;
         response.insert_header("Content-Length", asset.len.to_string())?;
         response.insert_header("X-Content-Type-Options", "nosniff")?;
+        exchange.header(&mut response)?;
+        crate::http3::advertise(content, session, &mut response)?;
         session
             .write_response_header(Box::new(response), head || asset.len == 0)
             .await?;
         if !head && asset.len != 0 {
-            asset.stream(session).await?;
+            asset.stream(session, &mut exchange).await?;
         }
         Ok(())
     }
@@ -162,12 +189,14 @@ impl Site {
             file,
             len: metadata.len(),
             mime,
+            modified: metadata.modified().ok(),
+            index: path.file_name().is_some_and(|name| name == INDEX),
         })
     }
 }
 
 impl Asset {
-    async fn stream(self, session: &mut Session) -> Result<()> {
+    async fn stream(self, session: &mut Session, exchange: &mut Exchange) -> Result<()> {
         // Bound both buffering and the bytes sent if a file changes during transfer.
         let mut file = tokio::fs::File::from_std(self.file).take(self.len);
         while file.limit() != 0 {
@@ -182,9 +211,10 @@ impl Asset {
                     "static file truncated during transfer",
                 ));
             }
-            session
-                .write_response_body(Some(chunk.freeze()), file.limit() == 0)
-                .await?;
+            let end = file.limit() == 0;
+            let mut body = Some(chunk.freeze());
+            exchange.body(&mut body, end)?;
+            session.write_response_body(body, end).await?;
         }
         Ok(())
     }

@@ -13,12 +13,12 @@ use upstreams::{parse_pool, parse_upstream};
 #[derive(Debug)]
 pub struct Config {
     pub listeners: crate::listeners::Listeners,
-
+    pub http3: bool,
     pub policy: crate::policy::Policy,
     pub rules: Vec<crate::rules::Rule>,
     pub metrics: Arc<crate::metrics::Metrics>,
     pub metrics_path: Option<String>,
-
+    pub content: crate::content::Content,
     pub workers: Option<usize>,
     pub auto_reload: bool,
     pub shutdown_timeout: Duration,
@@ -50,11 +50,11 @@ impl Config {
 
     pub fn load(input: &str, path: &Path, previous: Option<&Self>) -> Result<Self, String> {
         let mut listeners = crate::listeners::Builder::default();
-
+        let mut http3 = None;
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
         let mut metrics_path = None;
-
+        let mut content = crate::content::Content::default();
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut workers = None;
         let mut auto_reload = None;
@@ -82,6 +82,15 @@ impl Config {
                         Some(parse_workers(args).map_err(|e| format!("line {line_number}: {e}"))?);
                 }
                 ["listen" | "tls" | "sni", ..] => listeners.parse(line_number, &parts)?,
+                ["http3", mode @ ("on" | "off")] if http3.is_none() => http3 = Some(*mode == "on"),
+                ["http3", ..] => {
+                    return Err(format!(
+                        "line {line_number}: expected one http3 on or http3 off directive"
+                    ));
+                }
+                ["compress" | "cache", ..] => content
+                    .configure(&parts)
+                    .map_err(|e| format!("line {line_number}: {e}"))?,
                 ["allow" | "block" | "limit", ..] => policy
                     .parse(&parts)
                     .map_err(|e| format!("line {line_number}: {e}"))?,
@@ -167,6 +176,10 @@ impl Config {
         }
 
         let listeners = listeners.build(dir, previous.map(|c| &c.listeners))?;
+        let http3 = http3.unwrap_or(false);
+        if http3 && listeners.tls.is_none() {
+            return Err("http3 on requires an HTTPS listener".into());
+        }
         policy.inherit(previous.map(|c| &c.policy));
         crate::rules::validate(&rules)?;
         let metrics = previous.map(|c| c.metrics.clone()).unwrap_or_default();
@@ -190,12 +203,12 @@ impl Config {
         Ok(Self {
             listeners,
             workers,
-
+            http3,
             policy,
             rules,
             metrics,
             metrics_path,
-
+            content,
             auto_reload: auto_reload.unwrap_or(false),
             shutdown_timeout,
             routes,

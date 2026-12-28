@@ -91,11 +91,16 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
     let (active, config) = watch::channel(Arc::new(config));
     let mut workers = Workers::start(count, config)?;
     let (shutdown, shutdown_rx) = watch::channel(false);
-
+    let mut quic = crate::http3::Server::default();
     let mut renewals = JoinSet::new();
     {
         let config = active.borrow();
-
+        quic.update(
+            &config,
+            config.listeners.bound(),
+            active.subscribe(),
+            shutdown_rx.clone(),
+        )?;
         crate::acme::update(config.listeners.automatic.as_ref(), &mut renewals);
     }
     let mut clients = JoinSet::new();
@@ -126,6 +131,18 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
                 replacement,
                 request,
             } => {
+                if let Err(error) = quic.update(
+                    &config,
+                    config.listeners.bound(),
+                    active.subscribe(),
+                    shutdown_rx.clone(),
+                ) {
+                    eprintln!("reload failed: {error}");
+                    if let Some(request) = request {
+                        tokio::spawn(request.respond(Err(error)));
+                    }
+                    continue;
+                }
                 // Every bind and certificate check succeeded. No TCP accepts
                 // occur between swapping sockets and publishing the routes.
                 listeners = replacement;
@@ -155,7 +172,7 @@ pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), S
             request.respond(Ok(())).await;
         }
     };
-    tokio::join!(acknowledge, drain(clients, limit));
+    tokio::join!(acknowledge, drain(clients, limit), quic.shutdown());
     Ok(())
 }
 
