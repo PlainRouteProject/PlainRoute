@@ -12,11 +12,20 @@ route example.test /api -> http://127.0.0.1:3001
 route * / -> http://127.0.0.1:3002
 ```
 
-The most specific host and then the longest matching path win. A path `/api` matches `/api` and `/api/users`, but not `/apix`. Plainroute forwards the original request path and sets `Host` to the selected upstream's host and port. Requests with no matching route receive HTTP 404.
+The most specific host and then the longest matching path win. A path `/api` matches `/api` and `/api/users`, but not `/apix`. Unless a rewrite applies, Plainroute forwards the original request path and sets `Host` to the selected upstream's host and port. Requests with no matching route receive HTTP 404.
 
 The timeout directives are optional and accept positive values in milliseconds (`500ms`) or seconds (`5s`). Defaults are 5 seconds for upstream connection and 30 seconds each for upstream reads and writes. Upstream connection failures return 502; upstream timeouts return 504 when a response has not already started. Each completed request writes an access line with method, host, path, status, upstream, duration, and error type.
 
 Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection.
+
+## Configuration guides
+
+- [Limits, IP access rules, redirects, rewrites and Prometheus](docs/policy.md)
+- [Compression and shared caching](docs/content.md)
+- [Multiple listeners, SNI, HTTP/3 and automatic HTTPS](docs/listeners.md)
+- [HTTPS backends, weighted balancing, HTTP/2, WebSocket and gRPC](docs/upstreams.md)
+- [Docker and systemd installation](deploy/README.md)
+- [Reproducible proxy benchmarks](benchmarks/README.md)
 
 ## Static files
 
@@ -54,7 +63,7 @@ The `check` and `reload` commands open each configured root. The optional `spa` 
 
 ## Performance and workers
 
-Plainroute distributes new connections across workers in round-robin order. Each connection stays on one worker, which reuses its own pool of upstream connections. Workers share routing updates, load balancing and health state. A keep-alive client sees new routes on its next request after a reload.
+Plainroute distributes new TCP connections across workers in round-robin order. Each connection stays on one worker, which reuses its own pool of upstream connections. Workers share routing updates, load balancing and health state. A keep-alive client sees new routes on its next request after a reload.
 
 The default `workers auto` uses the available logical CPU count, up to eight workers. To choose a count explicitly, add one line at the top level of the configuration.
 
@@ -68,7 +77,7 @@ Each worker writes access logs to stdout in batches of about 16 KiB, on a 100 ms
 
 ## HTTPS
 
-Add one `tls` line to serve HTTPS on the configured address. Plainroute terminates TLS and forwards requests to HTTP backends. Omit the line to serve plain HTTP.
+Add one `tls` line to serve HTTPS on the configured address. Plainroute terminates TLS and can forward requests to HTTP or HTTPS backends. Omit the line to serve plain HTTP.
 
 ```text
 listen 127.0.0.1:8443
@@ -96,7 +105,7 @@ curl --cacert certs/fullchain.pem --resolve example.test:8443:127.0.0.1 https://
 
 To rotate a certificate, replace both files, run `plainroute check plainroute.https.conf`, then `plainroute reload plainroute.https.conf`. Automatic reload watches the configuration file only. Manual reload rereads both PEM files even when their paths are unchanged. Invalid PEM or a mismatched key leaves the running configuration active. Clients still verify hostname, validity dates and trust.
 
-New connections use the new certificate. Existing TLS connections finish on their established sessions. When switching from HTTP to HTTPS, Plainroute rejects subsequent requests on old plaintext connections. TLS handshakes have a 10-second limit. This version supports HTTP/1.1 over TLS 1.2 or 1.3 with one certificate chain per listener.
+New connections use the new certificate. Existing TLS connections finish on their established sessions. When switching from HTTP to HTTPS, Plainroute rejects subsequent requests on old plaintext connections. TLS handshakes have a 10-second limit. TCP listeners negotiate HTTP/1.1 or HTTP/2 over TLS 1.2 or 1.3. See the [listener guide](docs/listeners.md) for SNI certificates, automatic renewal and optional HTTP/3 over QUIC.
 
 ## Load balancing and health checks
 
@@ -116,7 +125,7 @@ pool app {
 route example.test / -> app
 ```
 
-Plainroute sends each request to the next healthy server in round-robin order, including requests on a reused client connection. Routes pointing to the same pool share its rotation and health state. A pool needs at least one distinct HTTP server. Pool names are case-sensitive and start with a letter, followed by letters, digits, underscores or hyphens.
+By default, Plainroute sends each request to the next healthy server in round-robin order, including requests on a reused client connection. Routes pointing to the same pool share its rotation and health state. A pool needs at least one distinct HTTP or HTTPS server. Pool names are case-sensitive and start with a letter, followed by letters, digits, underscores or hyphens.
 
 The optional `health /health` line starts an independent HTTP GET check for each server at startup. The first successful check admits that server to the rotation. Any final `2xx` status passes. Other statuses, connection errors and timeouts remove the server until its next success. Checks use the server's own `Host`, ignore the response body and do not follow redirects. State changes go to stderr.
 
@@ -184,8 +193,8 @@ The Docker `run` command uses `plainroute.docker.conf`, publishes port 8080 on t
 
 For a quick local test, start a backend on port 3000 and send a request with `Host: example.test` to port 8080. The supplied configuration uses the loopback interface, so it is not exposed on other network interfaces.
 
-This version accepts one `listen` address and HTTP upstreams. It resolves each upstream hostname to one address when the configuration loads.
+Repeat `listen` to bind multiple addresses. Each HTTP or HTTPS upstream hostname resolves to one address when the configuration loads.
 
 ## Roadmap
 
-Request limits are next. See the [Plainroute roadmap](ROADMAP.md) for completed phases, planned features and their dependencies.
+See the [Plainroute roadmap](ROADMAP.md) for the phase history, verification and remaining performance target.

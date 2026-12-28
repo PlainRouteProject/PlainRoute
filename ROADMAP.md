@@ -1,6 +1,6 @@
 # Plainroute roadmap
 
-**Next up is phase 8, request limits.** The [README](README.md) describes the configuration supported today.
+The [README](README.md) links to configuration and deployment guides. The throughput goal below remains open.
 
 ## Completed
 
@@ -27,44 +27,27 @@ The performance target remains open. With 24 persistent connections, the median 
 
 The 24 and 96 rows show medians of three 30-second trials per protocol. The stress row shows one 30-second trial per protocol. In the HTTP stress test, the proxy opened zero new upstream connections after warm-up, down from 48,618. All 32,296,276 measured responses in these 14 trials passed status, size, content and backend count checks.
 
-These are local Linux release builds on an i5-12450HX. The driver, proxy and single HTTP backend shared one Docker container on WSL2. Each HTTP/1.1 client requested a 1 KiB response, one request at a time. Access logs went to `/dev/null`. Warm-up, connection setup and TLS handshakes were excluded. See the [phase 6 baseline](.ecc/benchmarks/plainroute-815f7aa-linux.json) and [phase 6.5 results](.ecc/benchmarks/plainroute-phase65-linux.json) for the controls, trial ranges and resource use. Recheck sustained throughput with a separate load generator in phase 12.
+These are local Linux release builds on an i5-12450HX. The driver, proxy and single HTTP backend shared one Docker container on WSL2. Each HTTP/1.1 client requested a 1 KiB response, one request at a time. Access logs went to `/dev/null`. Warm-up, connection setup and TLS handshakes were excluded. See the [phase 6 baseline](.ecc/benchmarks/plainroute-815f7aa-linux.json) and [phase 6.5 results](.ecc/benchmarks/plainroute-phase65-linux.json) for the controls, trial ranges and resource use. The [phase 12 comparison](benchmarks/README.md) separates the driver and proxy processes on a shared host. A dedicated load-generator machine is still needed for a capacity estimate.
 
-## Planned
+## Implemented after phase 7
 
-Keep existing configurations working. For each new setting, include a short example, a useful validation error and a test of the default behavior.
-
-### Serving and operating applications
-
-| Phase | Feature | What to verify |
+| Phase | Feature | Verification |
 | --- | --- | --- |
-| 8 | Request limits | Enforce request rates, concurrent connection limits and maximum request body sizes. Test each limit at its boundary. |
-| 9 | Compression and caching | Negotiate gzip or Brotli, keep cached variants separate and respect cache directives and expiry. |
-| 10 | Monitoring and metrics | Expose Prometheus metrics for request counts, response status, latency and upstream health. |
-| 11 | Automatic HTTPS | Obtain and renew a Let's Encrypt certificate through ACME. Keep the active certificate if renewal fails. Start with the single listener from phase 6. |
-| 12 | Performance and benchmarks | Record throughput, latency, CPU and memory under equivalent workloads for Plainroute, NGINX, Caddy and Traefik. Publish the configurations and commands so later phases can repeat the comparison. |
+| 8 | [Request limits](docs/policy.md) | Rate windows, concurrent connections, declared and chunked uploads |
+| 9 | [Compression and caching](docs/content.md) | gzip, Brotli, cache variants, expiry, invalidation and memory limits |
+| 10 | [Prometheus](docs/policy.md#prometheus) | Status counters, latency histogram and health transitions across reloads |
+| 11 | [Automatic HTTPS](docs/listeners.md#automatic-https-with-lets-encrypt) | Offline ACME issuance, TLS-ALPN-01 and failed renewal with the previous certificate retained. Public issuance requires a domain. |
+| 12 | [Proxy benchmarks](benchmarks/README.md) | Repeatable HTTP/1.1 comparison against NGINX, Caddy and Traefik |
+| 13 | [Multiple listeners](docs/listeners.md) | HTTP and HTTPS together, transactional TCP bind on reload |
+| 14 | [SNI](docs/listeners.md#select-a-certificate-by-domain) | Multiple certificates, unknown and absent names, rotation |
+| 15 | [HTTPS upstreams](docs/upstreams.md) | Chain and hostname validation for requests and health checks |
+| 16 | [Rewriting and redirects](docs/policy.md#path-handling) | Queries, prefix boundaries, loop detection and HTTPS redirects |
+| 17 | [IP access](docs/policy.md#admission-and-limits) | IPv4, IPv6, CIDRs, mapped addresses, block precedence |
+| 18 | [Weighted and least connections](docs/upstreams.md) | Distribution, active requests, failure and recovery |
+| 19 | [HTTP/2 and HTTP/3](docs/listeners.md) | Multiplexed HTTP/2 on both hops, QUIC requests and UDP fallback |
+| 20 | [WebSocket and gRPC](docs/upstreams.md) | Upgrade, text, binary, close, unary and streaming RPCs, trailers, status and cancellation |
+| 21 | [Docker and systemd](deploy/README.md) | Lifecycle checks in [test-image.sh](scripts/test-image.sh) and [test-systemd.sh](scripts/test-systemd.sh) |
 
-### Listeners, routing and upstreams
+## Next
 
-| Phase | Feature | What to verify |
-| --- | --- | --- |
-| 13 | Multiple listeners | Serve HTTP and HTTPS simultaneously. If a new address fails to bind during reload, keep all current listeners running. |
-| 14 | Server Name Indication (SNI) | Select different certificates for domains sharing one HTTPS listener. Test missing and unknown names, then rotate one certificate without affecting the others. |
-| 15 | HTTPS upstreams | Connect to HTTPS backends for both proxy traffic and health checks. Verify the certificate chain and hostname, including failure cases. |
-| 16 | URL rewriting and redirects | Rewrite a path internally or return a redirect to the client. Test query strings, redirect loops and HTTP-to-HTTPS redirects across listeners. |
-| 17 | IP allowlist and blocklist | Match IPv4 and IPv6 addresses and CIDR ranges. Define precedence for overlapping rules and test the behavior of unmatched clients. |
-| 18 | Weighted load balancing and least connections | Verify traffic distribution with unequal weights and selection by active connection count. Both policies must skip unhealthy servers and handle recovery. |
-
-### Protocols, packaging and releases
-
-| Phase | Feature | What to verify |
-| --- | --- | --- |
-| 19 | HTTP/2 and HTTP/3 | Test HTTP/2 negotiation and multiplexing on client and upstream connections. Test HTTP/3 over QUIC on the client side and fallback when UDP is unavailable. |
-| 20 | WebSocket and gRPC proxying | Run dedicated end-to-end tests for each protocol as described below. |
-| 21 | Docker image and Linux systemd service | Ship a runtime image alongside the existing development image and provide a systemd unit. Test startup, configuration reload and graceful shutdown in both environments. |
-| 22 | GitHub Actions and automated releases | Run formatting, Clippy and tests on Windows and Linux. For version tags, publish release binaries, checksums and the Docker image only after checks pass. |
-
-### Dependencies and protocol tests
-
-- **WebSocket** can use HTTP/1.1 independently of phase 19. Test the upgrade handshake, bidirectional text and binary messages, and clean connection closure.
-- **gRPC** needs HTTP/2 on both sides of the proxy. Test unary and streaming calls, trailers, status propagation and cancellation. HTTP/3 can proceed separately.
-- **GitHub Actions** checks can start before phase 21. Automated image publication depends on the runtime image from that phase.
+Phase 22 automates Windows and Linux checks, versioned binaries, checksums and container publishing on GitHub Actions.
