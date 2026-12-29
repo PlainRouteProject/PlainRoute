@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Plainroute">
+<style>@media(prefers-color-scheme:dark){g{fill:white}}</style>
+<g fill="#000000" fill-rule="evenodd">
+<path d="M0 15V9a8 8 0 0 1 16 0V15L12 11.65V9a4 4 0 0 0-8 0V11.65Z M2 15L6.7 11.2L5.3 15Z M14 15L9.3 11.2L10.7 15Z"/>
+</g>
+</svg>

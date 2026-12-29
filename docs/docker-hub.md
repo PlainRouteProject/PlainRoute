@@ -1,3 +1,4 @@
+![Plainroute tunnel logo](https://raw.githubusercontent.com/PlainRouteProject/PlainRoute/main/docs/assets/plainroute.png)
 # Plainroute
 
 Rust reverse proxy and static file server with automatic HTTPS, HTTP/3 and load balancing.

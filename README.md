@@ -1,4 +1,11 @@
-# Plainroute
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-white.svg">
+    <img src="public/logo.svg" width="100" height="100" alt="Plainroute tunnel logo">
+  </picture>
+</p>
+
+<h1 align="center">Plainroute</h1>
 
 Plainroute is a Rust HTTP and HTTPS reverse proxy and static file server with a small, readable configuration format.
 
