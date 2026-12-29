@@ -25,9 +25,9 @@ The timeout directives are optional and accept positive values in milliseconds (
 
 Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection. A [site block](docs/sites.md#limits-headers-and-logs) also sets `X-Real-IP` and `X-Forwarded-Port` and can use `preserve_host` to pass the public hostname to the backend.
 
-## Multiple sites in v0.2.0
+## Multiple sites
 
-[Download v0.2.0 for Linux or Windows](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.0) and [verify the package](docs/releases.md#installing-a-release). Both archives include the [multi-site example](plainroute.sites.conf).
+[Download v0.2.1 for Linux or Windows](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.1) and [verify the package](docs/releases.md#installing-a-release). Both archives include the [multi-site example](plainroute.sites.conf).
 
 Group aliases and their policies in a `site` block. This example uses a PEM pair covering both names. Plainroute listens on IPv4 ports 80 and 443 and redirects HTTP requests to the matching HTTPS name.
 
@@ -51,7 +51,7 @@ Run the bundled site on [http://127.0.0.1:8080](http://127.0.0.1:8080/) without 
 docker run --rm --pull=always -p 127.0.0.1:8080:8080 miladsade96/plainroute:latest
 ```
 
-Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plainroute), `latest` tracks the highest stable release for Linux x86-64. Pin a version such as `miladsade96/plainroute:v0.2.0` or a digest for repeatable deployments. See the [Docker quickstart](docs/docker-hub.md) to proxy another container.
+Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plainroute), `latest` tracks the highest stable release for Linux x86-64. Pin a version such as `miladsade96/plainroute:v0.2.1` or a digest for repeatable deployments. See the [Docker quickstart](docs/docker-hub.md) to proxy another container.
 
 ## Configuration guides
 

@@ -35,7 +35,7 @@ To retry either operation, open [Actions → Docker Hub](https://github.com/Plai
 
 ## Installing a release
 
-Download `SHA256SUMS` and the archive for your platform from the same release, such as [v0.2.0](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.0). Both packages include the static and [multi-site](sites.md) examples.
+Download `SHA256SUMS` and the archive for your platform from the same release, such as [v0.2.1](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.1). Both packages include the static and [multi-site](sites.md) examples.
 
 ### Linux x86-64
 
@@ -68,4 +68,4 @@ Set-Location .\plainroute-release
 
 ### Containers
 
-Pull `miladsade96/plainroute:latest` to try the newest stable build or pin an existing tag such as `miladsade96/plainroute:v0.2.0`. See [deployment instructions](../deploy/README.md) for running the service, mounting certificates and rolling back.
+Pull `miladsade96/plainroute:latest` to try the newest stable build or pin an existing tag such as `miladsade96/plainroute:v0.2.1`. See [deployment instructions](../deploy/README.md) for running the service, mounting certificates and rolling back.

@@ -28,7 +28,7 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080/) in your browser. To remove 
 The image targets **Linux x86-64** (`linux/amd64`).
 
 - `latest` tracks the highest stable [GitHub release](https://github.com/PlainRouteProject/PlainRoute/releases).
-- A version tag such as `v0.2.0` keeps deployments on a specific release. For an exact image, pin the digest from the [Tags page](https://hub.docker.com/r/miladsade96/plainroute/tags).
+- A version tag such as `v0.2.1` keeps deployments on a specific release. For an exact image, pin the digest from the [Tags page](https://hub.docker.com/r/miladsade96/plainroute/tags).
 
 ## Proxy an application
 

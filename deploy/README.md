@@ -9,7 +9,7 @@ The [published image](https://hub.docker.com/r/miladsade96/plainroute) targets `
 The following commands use the sample configuration in this repository. For a backend on a shared network, see the [reverse proxy example](../docs/docker-hub.md#proxy-an-application).
 
 ```sh
-image=miladsade96/plainroute:v0.2.0
+image=miladsade96/plainroute:v0.2.1
 docker pull "$image"
 docker run --name plainroute -d -p 127.0.0.1:8080:8080 \
   -v "$PWD/deploy:/etc/plainroute:ro" \
