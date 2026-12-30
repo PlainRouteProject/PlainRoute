@@ -2,8 +2,9 @@
 mod cache;
 mod encoding;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::HeaderMap;
@@ -17,10 +18,49 @@ use encoding::{Coding, Encoder, Negotiation};
 pub struct Content {
     pub h3_bound: std::sync::OnceLock<std::collections::HashSet<std::net::SocketAddr>>,
     choices: Vec<Coding>,
+    global: Option<Duration>,
+    routes: bool,
+    disk: Option<(PathBuf, usize)>,
+    stale: Option<Duration>,
     cache: Option<Arc<Cache>>,
 }
 
+/// Cache lifetimes also accept whole minutes or hours.
+pub fn ttl(value: &str) -> Result<Duration, String> {
+    for (suffix, factor) in [('m', 60), ('h', 3600)] {
+        if let Some(raw) = value.strip_suffix(suffix) {
+            return raw
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| n.checked_mul(factor))
+                .map(Duration::from_secs)
+                .ok_or_else(|| "expected a positive cache duration".into());
+        }
+    }
+    crate::config::parse_duration(value, "cache")
+}
+
 impl Content {
+    pub fn enable_routes(&mut self) {
+        self.routes = true;
+    }
+
+    pub fn validate(&mut self, dir: &Path, input: &str) -> Result<(), String> {
+        if self.global.is_none() && !self.routes {
+            if self.disk.is_some() || self.stale.is_some() {
+                return Err("cache_disk and cache_stale require cache <duration>".into());
+            }
+            return Ok(());
+        }
+        let mut cache = Cache::new(self.stale.unwrap_or_default());
+        if let Some((path, capacity)) = &self.disk {
+            cache.enable_disk(&dir.join(path), *capacity, dir, input)?;
+        }
+        self.cache = Some(Arc::new(cache));
+        Ok(())
+    }
+
     pub fn configure(&mut self, parts: &[&str]) -> Result<(), String> {
         match parts {
             ["compress", ..] if !self.choices.is_empty() => {
@@ -35,11 +75,23 @@ impl Content {
                     self.choices.push(coding);
                 }
             }
-            ["cache", ..] if self.cache.is_some() => return Err("duplicate cache directive".into()),
-            ["cache", value] => {
-                let ttl = crate::config::parse_duration(value, "cache")?;
-                self.cache = Some(Arc::new(Cache::new(ttl)));
+            ["cache", ..] if self.global.is_some() => {
+                return Err("duplicate cache directive".into());
             }
+            ["cache", value] => {
+                self.global = Some(ttl(value)?);
+            }
+            ["cache_disk", path, size] if self.disk.is_none() => {
+                let capacity = crate::policy::size(size)
+                    .filter(|n| (1024 * 1024..=isize::MAX as usize).contains(n))
+                    .ok_or("cache_disk needs at least 1MiB")?;
+                self.disk = Some((PathBuf::from(path), capacity));
+            }
+            ["cache_disk", ..] => return Err("expected one cache_disk <directory> <size>".into()),
+            ["cache_stale", value] if self.stale.is_none() => {
+                self.stale = Some(ttl(value)?);
+            }
+            ["cache_stale", ..] => return Err("expected one cache_stale <duration>".into()),
             ["cache", ..] => return Err("expected cache <duration>".into()),
             _ => return Err("expected compress gzip or compress brotli gzip".into()),
         }
@@ -86,12 +138,19 @@ fn streaming(headers: &HeaderMap) -> bool {
     })
 }
 
+enum Source {
+    File(Option<FileVersion>),
+    Proxy(usize, Option<Duration>),
+}
 impl Exchange {
-    pub async fn proxy(
+    pub async fn proxy_variant(
         &mut self,
         session: &mut Session,
         config: &Content,
         https: bool,
+        route_id: usize,
+        ttl: Option<Duration>,
+        eligible: bool,
     ) -> Result<bool> {
         let method = &session.req_header().method;
         if !method.is_safe() {
@@ -103,12 +162,16 @@ impl Exchange {
             }
             return Ok(false);
         }
-        if !matches!(method.as_str(), "GET" | "HEAD") {
+        if !eligible || !matches!(method.as_str(), "GET" | "HEAD") {
             return Ok(false);
         }
-        let cache_only = config.cache.is_some()
-            && cache::directive(&session.req_header().headers, "only-if-cached");
-        if self.prepare(session, config, https, false, None).await? {
+        let ttl = ttl.or(config.global).filter(|v| !v.is_zero());
+        let cache_only =
+            ttl.is_some() && cache::directive(&session.req_header().headers, "only-if-cached");
+        if self
+            .prepare(session, config, https, Source::Proxy(route_id, ttl))
+            .await?
+        {
             return Ok(true);
         }
         if cache_only {
@@ -138,7 +201,8 @@ impl Exchange {
             length,
             index,
         });
-        self.prepare(session, config, https, true, file).await
+        self.prepare(session, config, https, Source::File(file))
+            .await
     }
 
     async fn prepare(
@@ -146,9 +210,12 @@ impl Exchange {
         session: &mut Session,
         config: &Content,
         https: bool,
-        local: bool,
-        file: Option<FileVersion>,
+        source: Source,
     ) -> Result<bool> {
+        let (local, route_id, file, ttl) = match source {
+            Source::File(file) => (true, 0, file, config.global),
+            Source::Proxy(id, ttl) => (false, id, None, ttl),
+        };
         if !session.as_downstream_mut().is_body_empty() {
             return Ok(false);
         }
@@ -167,9 +234,11 @@ impl Exchange {
         if !head
             && allow_cache
             && (!local || file.is_some())
+            && let Some(ttl) = ttl
             && let Some(cache) = &config.cache
-            && let Some(key) = Key::new(req, https, crate::headers::local_port(session), file)
+            && let Some(mut key) = Key::new(req, https, crate::headers::local_port(session), file)
         {
+            key.route = route_id;
             let bypass = req.headers.contains_key("pragma")
                 || req
                     .headers
@@ -178,10 +247,10 @@ impl Exchange {
                     .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"only-if-cached"));
             if bypass {
                 if !cache::directive(&req.headers, "no-store") {
-                    cache.discard(&key);
+                    cache.discard(&key).await;
                 }
             } else {
-                miss = cache.lookup(key, session, config).await?;
+                miss = cache.lookup(key, session, config, ttl).await?;
                 if miss.is_none() {
                     return Ok(true);
                 }
@@ -196,18 +265,43 @@ impl Exchange {
         Ok(false)
     }
 
+    pub async fn stale(&self, session: &mut Session, config: &Content) -> Result<bool> {
+        if let Some(miss) = self.0.as_ref().and_then(|s| s.miss.as_ref()) {
+            return miss.serve_stale(session, config).await;
+        }
+        Ok(false)
+    }
+
+    pub async fn header_async(&mut self, response: &mut ResponseHeader) -> Result<()> {
+        if let Some(state) = self.0.as_mut() {
+            if let Some(cache) = &state.invalidate {
+                if response.status.is_success() || response.status.is_redirection() {
+                    cache.invalidate().await;
+                }
+                return Ok(());
+            }
+            // Let Pingora terminate the upstream exchange before emitting the
+            // complete replacement representation, even on a bodyless error.
+            if matches!(response.status.as_u16(), 500 | 502 | 503 | 504)
+                && state.miss.as_ref().is_some_and(Miss::can_serve_stale)
+            {
+                return Err(Error::new_up(HTTPStatus(response.status.as_u16())));
+            }
+            if !response.status.is_informational()
+                && let Some(miss) = state.miss.as_mut()
+                && !miss.retire_stale().await
+            {
+                // A competing response or purge already superseded this fill.
+                state.miss = None;
+            }
+        }
+        self.header(response)
+    }
+
     pub fn header(&mut self, response: &mut ResponseHeader) -> Result<()> {
         let Some(state) = self.0.as_mut() else {
             return Ok(());
         };
-        if let Some(cache) = &state.invalidate {
-            if response.status.is_success() || response.status.is_redirection() {
-                // Invalidate all variants on confirmed writes. A write to one
-                // route can affect data returned through other routes.
-                cache.clear();
-            }
-            return Ok(());
-        }
         let headers = &response.headers;
         if response.status != 200
             || streaming(headers)
@@ -227,7 +321,7 @@ impl Exchange {
             return Ok(());
         };
         let candidate = state.miss.take().and_then(|miss| {
-            let ttl = miss.cache.ttl;
+            let ttl = miss.ttl;
             let fresh = if state.local {
                 Freshness::file(ttl)
             } else {

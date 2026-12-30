@@ -159,7 +159,7 @@ impl Config {
                         "line {line_number}: expected one http3 on or http3 off directive"
                     ));
                 }
-                ["compress" | "cache", ..] => content
+                ["compress" | "cache" | "cache_disk" | "cache_stale", ..] => content
                     .configure(&parts)
                     .map_err(|e| format!("line {line_number}: {e}"))?,
                 ["upstream_idle", n] if idle_pool.is_none() => {
@@ -352,6 +352,11 @@ impl Config {
         for (line, host, path, target, conditions) in pending {
             let target = parse_target(&target, dir, &pools)
                 .map_err(|message| format!("line {line}: {message}"))?;
+            if conditions.as_ref().is_some_and(|c| c.ttl.is_some())
+                && matches!(target, Target::Static(_))
+            {
+                return Err(format!("line {line}: route cache requires a proxy"));
+            }
             routes.push(Route {
                 conditions,
                 host: host.to_ascii_lowercase(),
@@ -359,6 +364,15 @@ impl Config {
                 target,
             });
         }
+        if routes.iter().any(|r| {
+            r.conditions
+                .as_ref()
+                .and_then(|c| c.ttl)
+                .is_some_and(|t| !t.is_zero())
+        }) {
+            content.enable_routes();
+        }
+        content.validate(dir, input)?;
         // Index once per generation. Within a host the first matching prefix
         // is the longest. Preserve the stable route indices used by reloads.
         let mut by_host = HashMap::<String, Vec<usize>>::new();

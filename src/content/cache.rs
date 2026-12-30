@@ -1,3 +1,4 @@
+mod disk;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -145,6 +146,7 @@ pub(super) struct FileVersion {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
+    pub(super) route: usize,
     https: bool,
     local_port: Option<u16>,
     version: Version,
@@ -177,6 +179,7 @@ impl Key {
             .map(|v| v.as_bytes())
             .or_else(|| req.uri.authority().map(|a| a.as_str().as_bytes()))?;
         Some(Self {
+            route: 0,
             https,
             local_port,
             version: req.version,
@@ -213,6 +216,7 @@ fn header_size(headers: &HeaderMap) -> usize {
 }
 
 struct Entry {
+    disk_id: Option<i64>,
     response: ResponseHeader,
     payload: Bytes,
     fresh: Freshness,
@@ -250,15 +254,17 @@ impl Store {
 
 #[derive(Debug)]
 pub(super) struct Cache {
-    pub ttl: Duration,
+    stale: Duration,
+    disk: Option<disk::Disk>,
     store: Mutex<Store>,
     captures: Arc<Semaphore>,
 }
 
 impl Cache {
-    pub(super) fn new(ttl: Duration) -> Self {
+    pub(super) fn new(stale: Duration) -> Self {
         Self {
-            ttl,
+            stale,
+            disk: None,
             captures: Arc::new(Semaphore::new(MAX_BYTES / MAX_BODY)),
             store: Mutex::new(Store {
                 entries: LruCache::unbounded(),
@@ -268,19 +274,64 @@ impl Cache {
         }
     }
 
-    pub(super) fn clear(&self) {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.entries.clear();
-        store.used = 0;
-        store.generation = store.generation.wrapping_add(1);
+    pub(super) fn enable_disk(
+        &mut self,
+        path: &std::path::Path,
+        capacity: usize,
+        base: &std::path::Path,
+        input: &str,
+    ) -> Result<(), String> {
+        self.disk = Some(disk::Disk::open(path, capacity, base, input)?);
+        Ok(())
     }
 
-    pub(super) fn discard(&self, key: &Key) {
+    fn remove(&self, key: Option<&Key>, expected: Option<&Arc<Entry>>) -> bool {
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = store.entries.pop(key) {
-            store.used -= old.size() + key.size();
+        if let Some(key) = key {
+            if let Some(entry) = expected
+                && !store
+                    .entries
+                    .peek(key)
+                    .is_some_and(|old| Arc::ptr_eq(old, entry))
+            {
+                return false;
+            }
+            if let Some(old) = store.entries.pop(key) {
+                store.used -= old.size() + key.size();
+            }
+        } else {
+            store.entries.clear();
+            store.used = 0;
         }
         store.generation = store.generation.wrapping_add(1);
+        true
+    }
+
+    // Only the management path waits synchronously for a durable purge.
+    #[cfg(test)]
+    pub(super) fn clear(&self) -> Result<(), String> {
+        self.remove(None, None);
+        if let Some(disk) = &self.disk {
+            disk.clear()?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn invalidate(&self) {
+        self.remove(None, None);
+        if let Some(disk) = &self.disk {
+            disk.remove(None, None).await;
+        }
+    }
+
+    pub(super) async fn discard(&self, key: &Key) {
+        if let Some(disk) = &self.disk
+            && key.file.is_none()
+        {
+            disk.remove(Some(key), None).await;
+        } else {
+            self.remove(Some(key), None);
+        }
     }
 
     pub(super) async fn lookup(
@@ -288,42 +339,149 @@ impl Cache {
         key: Key,
         session: &mut Session,
         config: &super::Content,
+        ttl: Duration,
     ) -> Result<Option<Miss>> {
-        let (entry, generation) = {
+        let (entry, generation) = if let Some(disk) = &self.disk
+            && key.file.is_none()
+        {
+            disk.lookup(&key).await
+        } else {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             (store.entries.get(&key).cloned(), store.generation)
         };
-        if let Some(entry) = entry
+        if let Some(entry) = entry.as_ref()
             && let Some(age) = entry.fresh.age()
         {
-            let mut response = entry.response.clone();
-            response.insert_header("Age", age.to_string())?;
-            crate::http3::advertise(config, session, &mut response)?;
-            session
-                .write_response_header(Box::new(response), entry.payload.is_empty())
-                .await?;
-            if !entry.payload.is_empty() {
-                session
-                    .write_response_body(Some(entry.payload.clone()), true)
-                    .await?;
-            }
+            entry.serve(session, config, age, false).await?;
             return Ok(None);
         }
+        let stale = entry.filter(|e| key.file.is_none() && e.stale_age(self.stale).is_some());
         Ok(Some(Miss {
-            cache: Arc::clone(self),
+            cache: self.clone(),
             key,
             generation,
+            ttl,
+            stale,
         }))
     }
 }
 
+impl Entry {
+    fn stale_age(&self, window: Duration) -> Option<u64> {
+        if window.is_zero() {
+            return None;
+        }
+        let headers = &self.response.headers;
+        if ["must-revalidate", "proxy-revalidate", "s-maxage"]
+            .iter()
+            .any(|k| directive(headers, k))
+        {
+            return None;
+        }
+        let mut max = window;
+        for value in headers.get_all("cache-control") {
+            for part in value.to_str().ok()?.split(',') {
+                let (name, raw) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
+                if name.trim().eq_ignore_ascii_case("stale-if-error") {
+                    max = max.min(seconds(raw)?);
+                }
+            }
+        }
+        let age = self.fresh.age.checked_add(self.fresh.received.elapsed())?;
+        let expired = age.checked_sub(self.fresh.lifetime)?;
+        (expired < max).then_some(age.as_secs())
+    }
+
+    async fn serve(
+        &self,
+        session: &mut Session,
+        config: &super::Content,
+        age: u64,
+        stale: bool,
+    ) -> Result<()> {
+        let mut response = self.response.clone();
+        response.insert_header("Age", age.to_string())?;
+        if stale {
+            response.insert_header("X-Plainroute-Cache", "stale")?;
+            response.insert_header("Cache-Control", "no-store")?;
+        }
+        crate::http3::advertise(config, session, &mut response)?;
+        session
+            .write_response_header(Box::new(response), self.payload.is_empty())
+            .await?;
+        if !self.payload.is_empty() {
+            session
+                .write_response_body(Some(self.payload.clone()), true)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Miss {
-    pub cache: Arc<Cache>,
+    cache: Arc<Cache>,
     key: Key,
     generation: u64,
+    pub ttl: Duration,
+    stale: Option<Arc<Entry>>,
 }
 
 impl Miss {
+    pub(super) fn can_serve_stale(&self) -> bool {
+        self.stale
+            .as_ref()
+            .is_some_and(|e| e.stale_age(self.cache.stale).is_some())
+    }
+
+    // A definitive response supersedes a stale representation, even when the
+    // replacement is private or a 404. A concurrent purge increments the
+    // generation independently and still prevents this capture from landing.
+    pub(super) async fn retire_stale(&mut self) -> bool {
+        if let Some(old) = self.stale.take() {
+            // Compare the identity of the row instead of just the global epoch.
+            // Another key may have changed without superseding this response.
+            let removed = if let Some(disk) = &self.cache.disk {
+                let Some(id) = old.disk_id else {
+                    return false;
+                };
+                disk.remove(Some(&self.key), Some(id)).await
+            } else {
+                self.cache.remove(Some(&self.key), Some(&old))
+            };
+            if !removed {
+                return false;
+            }
+            self.generation = self.generation.wrapping_add(1);
+        }
+        true
+    }
+
+    pub(super) async fn serve_stale(
+        &self,
+        session: &mut Session,
+        config: &super::Content,
+    ) -> Result<bool> {
+        let Some(entry) = &self.stale else {
+            return Ok(false);
+        };
+        // A purge while the origin was in flight supersedes the stale fallback.
+        let current = if let Some(disk) = &self.cache.disk {
+            disk.current(self.generation).await
+        } else {
+            let store = self.cache.store.lock().unwrap_or_else(|e| e.into_inner());
+            self.generation == store.generation
+                && store
+                    .entries
+                    .peek(&self.key)
+                    .is_some_and(|v| Arc::ptr_eq(v, entry))
+        };
+        if current && let Some(age) = entry.stale_age(self.cache.stale) {
+            entry.serve(session, config, age, true).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn capture(
         self,
         response: &ResponseHeader,
@@ -388,22 +546,26 @@ impl Capture {
         {
             return;
         }
+        let entry = Entry {
+            disk_id: None,
+            response: self.response,
+            payload: self.data.into_boxed_slice().into(),
+            fresh: self.fresh,
+        };
+        if self.miss.key.file.is_none()
+            && let Some(disk) = &self.miss.cache.disk
+        {
+            disk.insert(&self.miss.key, self.miss.generation, entry, self._permit);
+            return;
+        }
         let mut store = self
             .miss
             .cache
             .store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Never repopulate the cache with an in-flight read after a write.
         if store.generation == self.miss.generation {
-            store.insert(
-                self.miss.key,
-                Entry {
-                    response: self.response,
-                    payload: self.data.into_boxed_slice().into(),
-                    fresh: self.fresh,
-                },
-            );
+            store.insert(self.miss.key, entry);
         }
     }
 }
@@ -439,6 +601,39 @@ mod tests {
         assert_eq!(Freshness::upstream(&headers, TTL).unwrap().lifetime, TTL);
     }
 
+    #[test]
+    fn stale_window_respects_origin_and_operator_limits() {
+        let mut entry = Entry {
+            disk_id: None,
+            response: ResponseHeader::build(200, None).unwrap(),
+            payload: Bytes::from_static(b"public"),
+            fresh: Freshness::file(TTL),
+        };
+        assert_eq!(entry.stale_age(TTL), None);
+        entry.fresh.received -= TTL + Duration::from_secs(10);
+        assert!(entry.stale_age(TTL).is_some());
+        assert_eq!(entry.stale_age(Duration::from_secs(10)), None);
+        for directive in [
+            "stale-if-error=9",
+            "stale-if-error=bad",
+            "stale-if-error",
+            "must-revalidate",
+            "proxy-revalidate",
+            "s-maxage=60",
+        ] {
+            entry
+                .response
+                .insert_header("Cache-Control", directive)
+                .unwrap();
+            assert_eq!(entry.stale_age(TTL), None, "{directive}");
+        }
+        entry
+            .response
+            .insert_header("Cache-Control", "public, stale-if-error=30")
+            .unwrap();
+        assert!(entry.stale_age(TTL).is_some());
+    }
+
     fn key(i: usize) -> Key {
         let mut req = RequestHeader::build("GET", format!("/{i}").as_bytes(), None).unwrap();
         req.insert_header("Host", "example.test").unwrap();
@@ -453,6 +648,7 @@ mod tests {
             store.insert(
                 key(index),
                 Entry {
+                    disk_id: None,
                     response: ResponseHeader::build(200, None).unwrap(),
                     fresh: Freshness::file(TTL),
                     payload: data,
@@ -476,12 +672,86 @@ mod tests {
         assert!(store.entries.contains(&key(MAX_BYTES / MAX_BODY)));
     }
 
+    #[tokio::test]
+    async fn concurrent_revalidation_keeps_the_first_completed_refresh() {
+        for disk in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut cache = Cache::new(TTL);
+            if disk {
+                cache
+                    .enable_disk(directory.path(), 1024 * 1024, directory.path(), "test")
+                    .unwrap();
+            }
+            let cache = Arc::new(cache);
+            let expired = if let Some(db) = &cache.disk {
+                let initial = Miss {
+                    key: key(0),
+                    cache: cache.clone(),
+                    generation: 0,
+                    ttl: TTL,
+                    stale: None,
+                };
+                let mut fill = initial
+                    .capture(
+                        &ResponseHeader::build(200, None).unwrap(),
+                        Freshness::file(TTL),
+                        3,
+                    )
+                    .unwrap();
+                assert!(fill.append(b"old"));
+                fill.commit();
+                db.lookup(&key(0)).await.0.unwrap()
+            } else {
+                let mut store = cache.store.lock().unwrap();
+                store.insert(
+                    key(0),
+                    Entry {
+                        disk_id: None,
+                        response: ResponseHeader::build(200, None).unwrap(),
+                        payload: Bytes::from_static(b"old"),
+                        fresh: Freshness::file(Duration::ZERO),
+                    },
+                );
+                store.entries.peek(&key(0)).unwrap().clone()
+            };
+            let pending = || Miss {
+                key: key(0),
+                cache: cache.clone(),
+                generation: 0,
+                ttl: TTL,
+                stale: Some(expired.clone()),
+            };
+            let mut first = pending();
+            let mut second = pending();
+            assert!(first.retire_stale().await);
+            let response = ResponseHeader::build(200, None).unwrap();
+            let mut fresh = first.capture(&response, Freshness::file(TTL), 3).unwrap();
+            assert!(fresh.append(b"new"));
+            fresh.commit();
+            // The late response belongs to the old generation. It must not
+            // remove the new entry or gain permission to repopulate it.
+            assert!(!second.retire_stale().await);
+            let current = if let Some(store) = &cache.disk {
+                store.lookup(&key(0)).await.0
+            } else {
+                cache.store.lock().unwrap().entries.peek(&key(0)).cloned()
+            };
+            assert_eq!(
+                current.as_ref().map(|e| e.payload.as_ref()),
+                Some(b"new".as_slice()),
+                "disk={disk}"
+            );
+        }
+    }
+
     #[test]
     fn oversized_and_invalidated_captures_are_discarded() {
         let cache = Arc::new(Cache::new(TTL));
         let capture = |size| {
             let miss = Miss {
                 key: key(0),
+                stale: None,
+                ttl: TTL,
                 cache: cache.clone(),
                 generation: 0,
             };
@@ -498,7 +768,7 @@ mod tests {
         drop(held);
         assert!(capture(2).is_some());
         assert!(in_flight.append(b"ok"));
-        cache.clear();
+        cache.clear().unwrap();
         in_flight.commit();
         assert!(cache.store.lock().unwrap().entries.is_empty());
     }

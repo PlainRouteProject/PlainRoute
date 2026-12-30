@@ -2,7 +2,7 @@
 use http::{HeaderName, Method};
 use pingora::http::RequestHeader;
 use regex::{Regex, RegexBuilder};
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 #[derive(Debug, Default)]
 pub struct Conditions {
@@ -11,6 +11,7 @@ pub struct Conditions {
     headers: Vec<(HeaderName, String)>,
     query: Vec<(String, String)>,
     pub auth: Option<crate::auth::Auth>,
+    pub ttl: Option<Duration>,
 }
 
 pub type Pending<'a> = (usize, &'a str, Vec<&'a str>, Option<Arc<Conditions>>);
@@ -109,6 +110,13 @@ impl Conditions {
                 }
                 ["auth", ..] if rule.auth.is_none() => {
                     rule.auth = Some(crate::auth::Auth::parse(&words, dir).map_err(|e| err(&e))?)
+                }
+                ["cache", value] if rule.ttl.is_none() => {
+                    rule.ttl = Some(if *value == "off" {
+                        Duration::ZERO
+                    } else {
+                        crate::content::ttl(value).map_err(|e| err(&e))?
+                    });
                 }
                 ["proxy", args @ ..]
                     if target.is_none() && !args.is_empty() && args[0] != "static" =>

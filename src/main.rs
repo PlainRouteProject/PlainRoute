@@ -279,12 +279,17 @@ impl ProxyHttp for Plainroute {
             }
             // Pin the peer and Host for the entire request, including connection reuse.
             Target::Proxy(pool) => {
-                if !ctx.protected
-                    && conditions.is_none()
-                    && ctx.config.content.enabled()
+                if ctx.config.content.enabled()
                     && ctx
                         .content
-                        .proxy(session, &ctx.config.content, ctx.https)
+                        .proxy_variant(
+                            session,
+                            &ctx.config.content,
+                            ctx.https,
+                            index + 1,
+                            conditions.and_then(|r| r.ttl),
+                            !ctx.protected,
+                        )
                         .await?
                 {
                     return Ok(true);
@@ -293,6 +298,9 @@ impl ProxyHttp for Plainroute {
             }
         }
         if ctx.upstream.is_none() {
+            if ctx.content.stale(session, &ctx.config.content).await? {
+                return Ok(true);
+            }
             crate::headers::error(session, 503).await?;
             return Ok(true);
         }
@@ -367,7 +375,7 @@ impl ProxyHttp for Plainroute {
         resp: &mut pingora::http::ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        ctx.content.header(resp)?;
+        ctx.content.header_async(resp).await?;
         http3::advertise(&ctx.config.content, session, resp)
     }
     fn response_body_filter(
@@ -466,7 +474,7 @@ impl ProxyHttp for Plainroute {
         &self,
         session: &mut Session,
         error: &Error,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> FailToProxy {
         if session
             .as_downstream()
@@ -481,6 +489,25 @@ impl ProxyHttp for Plainroute {
             };
         }
         let status = proxy_error_status(error);
+        if matches!(error.esource(), ErrorSource::Upstream)
+            && matches!(status, 500 | 502 | 503 | 504)
+        {
+            match ctx.content.stale(session, &ctx.config.content).await {
+                Ok(true) => {
+                    return FailToProxy {
+                        error_code: 200,
+                        can_reuse_downstream: false,
+                    };
+                }
+                Err(_) => {
+                    return FailToProxy {
+                        error_code: 0,
+                        can_reuse_downstream: false,
+                    };
+                }
+                Ok(false) => {}
+            }
+        }
         if status != 0
             && let Err(write_error) = crate::headers::error(session, status).await
         {
