@@ -3,6 +3,8 @@
 
 Rust reverse proxy and static file server with automatic HTTPS, HTTP/3 and load balancing.
 
+**[Plainroute documentation](https://plainrouteproject.github.io/PlainRoute/)**
+
 Use a plain text configuration file to route requests by host and path, serve a website or balance traffic across healthy backends. Plainroute also supports HTTP/2, WebSocket and gRPC. You can validate changes before reloading.
 
 ## Try it locally
