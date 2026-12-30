@@ -1,5 +1,6 @@
 mod access_log;
 mod acme;
+mod admission;
 mod config;
 mod content;
 mod control;
@@ -43,6 +44,7 @@ struct RequestContext {
     content: content::Exchange,
     used: usize,
     started: Instant,
+    admission: admission::Request,
 }
 
 impl RequestContext {
@@ -78,6 +80,7 @@ impl ProxyHttp for Plainroute {
             content: Default::default(),
             used: 0,
             started: Instant::now(),
+            admission: Default::default(),
         }
     }
 
@@ -125,11 +128,18 @@ impl ProxyHttp for Plainroute {
             return Ok(true);
         }
         let req = session.req_header();
-        if let Some(authority) = req.uri.authority()
-            && let Some(host) = req.headers.get("host")
-            && !host
-                .as_bytes()
-                .eq_ignore_ascii_case(authority.as_str().as_bytes())
+        let mut hosts = req.headers.get_all(http::header::HOST).iter();
+        let host = hosts.next();
+        if hosts.next().is_some()
+            || req
+                .uri
+                .authority()
+                .zip(host)
+                .is_some_and(|(authority, host)| {
+                    !host
+                        .as_bytes()
+                        .eq_ignore_ascii_case(authority.as_str().as_bytes())
+                })
         {
             crate::headers::error(session, 400).await?;
             return Ok(true);
@@ -140,7 +150,6 @@ impl ProxyHttp for Plainroute {
             let host = match input.parse::<http::uri::Authority>() {
                 Ok(a)
                     if !input.contains('@')
-                        && req.headers.get_all("host").iter().count() <= 1
                         && (a.host().len() == input.len() || a.port_u16().is_some()) =>
                 {
                     a
@@ -171,7 +180,12 @@ impl ProxyHttp for Plainroute {
                 matched = Some(canonical);
             }
         }
-        if let Some(status) = ctx.config.policy.reject(session, ctx.body_limit()) {
+        if let Some(status) = ctx.config.policy.reject(
+            session,
+            ctx.body_limit(),
+            ctx.site.as_ref().map(|s| &s.policy),
+            &mut ctx.admission,
+        ) {
             session.as_downstream_mut().set_keepalive(None);
             crate::headers::error(session, status).await?;
             return Ok(true);
@@ -246,13 +260,12 @@ impl ProxyHttp for Plainroute {
         } else if let Some(host) = session.req_header().uri.authority() {
             upstream_request.insert_header("X-Forwarded-Host", host.as_str())?;
         }
-        if let Some(client_ip) = session
-            .as_downstream()
-            .client_addr()
-            .and_then(|address| address.as_inet())
-            .map(|address| address.ip().to_string())
-        {
-            upstream_request.insert_header("X-Forwarded-For", client_ip)?;
+        if let Some(client_ip) = ctx.admission.client {
+            let ip = headers::ip_value(client_ip);
+            if ctx.site.is_some() || ctx.config.policy.real_ip_enabled() {
+                upstream_request.insert_header("X-Real-IP", ip.clone())?;
+            }
+            upstream_request.insert_header("X-Forwarded-For", ip)?;
         }
         upstream_request.insert_header(
             "X-Forwarded-Proto",
@@ -323,8 +336,9 @@ impl ProxyHttp for Plainroute {
         let failed = error.is_some() || status >= 400 || status == 0;
         let error = error.map(|value| value.etype().as_str()).unwrap_or("-");
         let (logs, line) = {
+            let client = ctx.admission.client;
             let fields = format_args!(
-                "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error}",
+                "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error} client={client:?}",
                 session.req_header().method,
                 access_log::Peer(ctx.upstream.as_ref().map(|server| server.addr)),
                 ctx.started.elapsed().as_millis()
@@ -336,10 +350,9 @@ impl ProxyHttp for Plainroute {
             let time = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
-            let client = access_log::Peer(session.client_addr().and_then(|a| a.as_inet()).copied());
             (
                 &site.logs,
-                format!("{fields} timestamp_ms={} client={client}", time.as_millis()),
+                format!("{fields} timestamp_ms={}", time.as_millis()),
             )
         };
         logs.emit(line, failed).await;

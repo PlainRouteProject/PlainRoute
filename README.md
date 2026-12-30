@@ -23,7 +23,7 @@ The most specific host and then the longest matching path win. A path `/api` mat
 
 The timeout directives are optional and accept positive values in milliseconds (`500ms`) or seconds (`5s`). Defaults are 5 seconds for upstream connection and 30 seconds each for upstream reads and writes. Upstream connection failures return 502; upstream timeouts return 504 when a response has not already started. Each completed request writes an access line with method, host, path, status, upstream, duration, and error type.
 
-Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP, `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection. A [site block](docs/sites.md#limits-headers-and-logs) also sets `X-Real-IP` and `X-Forwarded-Port` and can use `preserve_host` to pass the public hostname to the backend.
+Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP by default (or the address resolved through [trusted proxies](docs/policy.md#trusted-proxies)), `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection. A [site block](docs/sites.md#limits-headers-and-logs) also sets `X-Real-IP` and `X-Forwarded-Port` and can use `preserve_host` to pass the public hostname to the backend.
 
 ## Multiple sites
 

@@ -130,9 +130,6 @@ impl Headers {
                 req.insert_header("X-Forwarded-Host", name)?;
             }
         }
-        if let Some(ip) = session.client_addr().and_then(|a| a.as_inet()) {
-            req.insert_header("X-Real-IP", ip.ip().to_canonical().to_string())?;
-        }
         if let Some(port) = local_port(session) {
             req.insert_header("X-Forwarded-Port", port.to_string())?;
         }
@@ -251,4 +248,22 @@ pub async fn error(session: &mut Session, status: u16) -> pingora::Result<()> {
     session
         .write_error_response(response, bytes::Bytes::new())
         .await
+}
+
+/// Reuse the formatted value across requests from a persistent connection.
+/// One entry per worker, keyed by the resolved IP (which may change behind a proxy).
+pub fn ip_value(ip: std::net::IpAddr) -> HeaderValue {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(std::net::IpAddr,HeaderValue)>> = const {std::cell::RefCell::new(None)};
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some((addr, value)) = last
+            && *addr == ip
+        {
+            return value.clone();
+        }
+        let value = HeaderValue::try_from(ip.to_string()).expect("IP address is ASCII");
+        *last = Some((ip, value.clone()));
+        value
+    })
 }

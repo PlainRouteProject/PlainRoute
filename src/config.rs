@@ -87,7 +87,22 @@ impl Config {
                     contact = Some(*email);
                 }
                 ["site", names @ .., "{"] => {
-                    let block = sites::parse(names, line_number, &mut lines, dir)?;
+                    let mut block = sites::parse(names, line_number, &mut lines, dir)?;
+                    if block
+                        .routes
+                        .len()
+                        .saturating_mul(block.names.len())
+                        .saturating_add(pending.len())
+                        > 100_000
+                    {
+                        return Err(format!("line {line_number}: too many expanded routes"));
+                    }
+                    block.site.name = block.names[0].to_ascii_lowercase();
+                    block.site.policy.inherit(
+                        previous
+                            .and_then(|c| c.sites.get(&block.site.name))
+                            .map(|s| &s.policy),
+                    );
                     let settings = site_settings.len();
                     site_settings.push((line_number, block.site));
                     for name in block.names {
@@ -127,7 +142,11 @@ impl Config {
                 ["compress" | "cache", ..] => content
                     .configure(&parts)
                     .map_err(|e| format!("line {line_number}: {e}"))?,
-                ["allow" | "block" | "limit", ..] => policy
+                ["timeout", "header" | "keepalive", ..]
+                | [
+                    "trusted_proxy" | "real_ip" | "allow" | "block" | "limit",
+                    ..,
+                ] => policy
                     .parse(&parts)
                     .map_err(|e| format!("line {line_number}: {e}"))?,
                 ["rewrite" | "redirect", ..] => rules.push(
@@ -229,6 +248,7 @@ impl Config {
         if http3 && listeners.tls.is_none() {
             return Err("http3 on requires an HTTPS listener".into());
         }
+        policy.validate()?;
         policy.inherit(previous.map(|c| &c.policy));
         crate::rules::validate(&rules)?;
         let mut shared = Vec::with_capacity(site_settings.len());

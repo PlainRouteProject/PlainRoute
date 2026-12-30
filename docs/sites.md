@@ -112,7 +112,7 @@ site api.example.com {
 | `preserve_host on` | Incoming authority including an explicit port | Incoming authority |
 | `preserve_host name` | Lowercase site name or matched alias without port | Same normalized name |
 
-Plainroute rebuilds forwarding headers from the connection. Sites also send `X-Real-IP` for the direct peer and `X-Forwarded-Port` for the local port. An outer proxy or container port mapping can change what Plainroute sees. Verify generated application links and client addresses in the intended deployment.
+Plainroute rebuilds forwarding headers from the connection. Sites also send `X-Real-IP` for the effective client (the direct peer unless [trusted proxies](policy.md#trusted-proxies) are configured) and `X-Forwarded-Port` for the local port. An outer proxy or container port mapping can change what Plainroute sees. Verify generated application links and client addresses in the intended deployment.
 
 Header values are literal. A single dash removes a field. Each field can be changed once per direction. Framing, upgrades, encodings and request forwarding fields are reserved. WebSocket upgrades are automatic. Response edits also apply to static files, local redirects, [cache hits](content.md) and generated errors after site selection.
 

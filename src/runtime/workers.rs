@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+mod ingress;
 
 use pingora::apps::ServerApp;
 use pingora::listeners::tls::Acceptor;
@@ -97,6 +97,7 @@ impl Workers {
         let socket = socket.into_std()?;
         clients.spawn_on(
             async move {
+                let limits = permit.ingress;
                 let _permit = permit;
                 let mut stream = match register(socket, peer) {
                     Ok(stream) => stream,
@@ -105,22 +106,29 @@ impl Workers {
                         return;
                     }
                 };
+                let started;
                 let stream: pingora::protocols::Stream = match tls {
                     Some(acceptor) => {
                         let Some(tls) = crate::tls::accept(&acceptor, stream, &mut shutdown).await
                         else {
                             return;
                         };
+                        started = tokio::time::Instant::now();
                         tls
                     }
                     None => {
+                        started = tokio::time::Instant::now();
                         let protocol = tokio::select! {
                             _ = shutdown.changed() => return,
-                            result = tokio::time::timeout(Duration::from_secs(60), http2_preface(&mut stream)) => result,
+                            result = tokio::time::timeout(limits.header.unwrap_or(ingress::DEFAULT_READ), http2_preface(&mut stream)) => result,
                         };
                         match protocol {
                             Ok(Ok(true)) => {
-                                Service::handle_event(Box::new(stream), h2c, shutdown).await;
+                                if limits.enabled() {
+                                    ingress::http2(Box::new(stream),h2c,shutdown,limits,started).await;
+                                } else {
+                                    Service::handle_event(Box::new(stream), h2c, shutdown).await;
+                                }
                                 return;
                             }
                             Ok(Ok(false)) => Box::new(stream),
@@ -128,7 +136,13 @@ impl Workers {
                         }
                     }
                 };
-                Service::handle_event(stream, proxy, shutdown).await;
+                if !limits.enabled() {
+                    Service::handle_event(stream, proxy, shutdown).await;
+                } else if matches!(stream.selected_alpn_proto(), Some(pingora::protocols::ALPN::H2)) {
+                    ingress::http2(stream,proxy,shutdown,limits,started).await;
+                } else {
+                    ingress::http1(stream,proxy,shutdown,limits,started).await;
+                }
             },
             &worker.handle,
         );

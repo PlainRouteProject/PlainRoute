@@ -5,6 +5,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::admission::{self, Ingress, SiteConnections, Slot};
 use ipnet::IpNet;
 use lru::LruCache;
 use pingora::prelude::*;
@@ -15,6 +16,13 @@ pub struct Policy {
     block: Vec<IpNet>,
     max_connections: Option<usize>,
     max_rate: Option<usize>,
+    trusted: Vec<IpNet>,
+    real_ip: Option<&'static str>,
+    ingress: Ingress,
+    max_requests: Option<usize>,
+    max_memory: Option<usize>,
+    requests: Arc<AtomicUsize>,
+    sockets: Option<Arc<Mutex<SiteConnections>>>,
     pub max_body: Option<usize>,
     active: Arc<AtomicUsize>,
     rates: Option<SharedRates>,
@@ -28,12 +36,9 @@ struct Window {
     used: usize,
 }
 
-pub struct Permit(Arc<AtomicUsize>);
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
+pub struct Permit {
+    _slot: Slot,
+    pub ingress: Ingress,
 }
 
 pub fn size(text: &str) -> Option<usize> {
@@ -53,7 +58,7 @@ pub fn size(text: &str) -> Option<usize> {
 impl Policy {
     pub fn parse(&mut self, parts: &[&str]) -> Result<(), &'static str> {
         let (limit, value) = match parts {
-            ["allow" | "block", address] => {
+            ["allow" | "block" | "trusted_proxy", address] => {
                 let net = address
                     .parse::<IpNet>()
                     .or_else(|_| address.parse::<IpAddr>().map(IpNet::from))
@@ -69,11 +74,41 @@ impl Policy {
                 } else {
                     net
                 };
-                if parts[0] == "block" {
-                    self.block.push(net);
-                } else {
-                    self.allow.push(net);
+                match parts[0] {
+                    "trusted_proxy" => self.trusted.push(net),
+                    "block" => self.block.push(net),
+                    _ => self.allow.push(net),
                 }
+                return Ok(());
+            }
+            ["real_ip", header] => {
+                if self.real_ip.is_some() {
+                    return Err("duplicate real_ip");
+                }
+                self.real_ip = Some(if header.eq_ignore_ascii_case("x-forwarded-for") {
+                    "x-forwarded-for"
+                } else if header.eq_ignore_ascii_case("x-real-ip") {
+                    "x-real-ip"
+                } else {
+                    return Err("expected real_ip X-Forwarded-For or real_ip X-Real-IP");
+                });
+                return Ok(());
+            }
+            ["timeout", kind @ ("header" | "keepalive"), value] => {
+                let field = if *kind == "header" {
+                    &mut self.ingress.header
+                } else {
+                    &mut self.ingress.keepalive
+                };
+                if field.is_some() {
+                    return Err("duplicate timeout");
+                }
+                let duration = crate::config::parse_duration(value, "timeout")
+                    .map_err(|_| "expected a positive timeout such as 500ms or 5s")?;
+                if duration > Duration::from_secs(86400) {
+                    return Err("header and keepalive timeouts cannot exceed 86400s");
+                }
+                *field = Some(duration);
                 return Ok(());
             }
             ["limit", "rate", v] => (
@@ -82,9 +117,12 @@ impl Policy {
             ),
             ["limit", "connections", v] => (&mut self.max_connections, v.parse().ok()),
             ["limit", "body", v] => (&mut self.max_body, size(v)),
+            ["limit", "header", v] => (&mut self.ingress.max_header, size(v)),
+            ["limit", "memory", v] => (&mut self.max_memory, size(v)),
+            ["limit", "requests", v] => (&mut self.max_requests, v.parse().ok()),
             _ => {
                 return Err(
-                    "expected limit rate 50/s, limit connections 500, limit body 8MB, allow IP or block IP",
+                    "expected limit rate, connections, requests, memory, header, body, allow IP, block IP, trusted_proxy IP or real_ip header",
                 );
             }
         };
@@ -99,12 +137,73 @@ impl Policy {
         Ok(())
     }
 
+    pub fn validate(&self) -> Result<(), String> {
+        if self.real_ip.is_some() && self.trusted.is_empty() {
+            return Err("real_ip requires at least one trusted_proxy".into());
+        }
+        if self.max_memory.is_some() {
+            admission::validate_memory()?;
+        }
+        Ok(())
+    }
+
+    pub fn real_ip_enabled(&self) -> bool {
+        !self.trusted.is_empty()
+    }
+
+    fn trusted(&self, ip: IpAddr) -> bool {
+        self.trusted.iter().any(|net| net.contains(&ip))
+    }
+
+    fn client(&self, direct: IpAddr, headers: &http::HeaderMap) -> Option<IpAddr> {
+        let mut current = direct.to_canonical();
+        if !self.trusted(current) {
+            return Some(current);
+        }
+        let name = self.real_ip.unwrap_or("x-forwarded-for");
+        let fields = headers.get_all(name);
+        if name == "x-real-ip" {
+            let mut values = fields.iter();
+            let Some(value) = values.next() else {
+                return Some(current);
+            };
+            if values.next().is_some() {
+                return None;
+            }
+            return Some(
+                value
+                    .to_str()
+                    .ok()?
+                    .trim()
+                    .parse::<IpAddr>()
+                    .ok()?
+                    .to_canonical(),
+            );
+        }
+        // Each proxy vouches only for the address immediately to its left.
+        // Never consult fields beyond the first untrusted hop.
+        for value in fields.iter().rev() {
+            for hop in value.to_str().ok()?.rsplit(',') {
+                current = hop.trim().parse::<IpAddr>().ok()?.to_canonical();
+                if !self.trusted(current) {
+                    return Some(current);
+                }
+            }
+        }
+        Some(current)
+    }
+
     pub fn inherit(&mut self, previous: Option<&Self>) {
         if let Some(old) = previous {
             self.active = Arc::clone(&old.active);
+            self.requests = Arc::clone(&old.requests);
+            self.sockets = old.sockets.clone();
             if self.max_rate == old.max_rate {
                 self.rates = old.rates.clone();
             }
+        }
+        if self.max_connections.is_some() && self.sockets.is_none() {
+            self.sockets = Some(Arc::default());
         }
         if self.max_rate.is_some() && self.rates.is_none() {
             self.rates = Some(Arc::new(Mutex::new(LruCache::new(
@@ -115,12 +214,25 @@ impl Policy {
 
     pub fn connection(&self) -> Option<Permit> {
         let max = self.max_connections.unwrap_or(usize::MAX);
-        self.active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < max).then(|| n + 1)
-            })
-            .ok()?;
-        Some(Permit(self.active.clone()))
+        Some(Permit {
+            _slot: Slot::acquire(&self.active, max)?,
+            ingress: self.ingress,
+        })
+    }
+
+    fn site_available(&self, session: &Session) -> bool {
+        let Some(max) = self.max_connections else {
+            return true;
+        };
+        let Some(socket) = session.digest().and_then(|d| d.socket_digest.as_ref()) else {
+            return false;
+        };
+        self.sockets.as_ref().is_some_and(|sockets| {
+            sockets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .admit(socket, max)
+        })
     }
 
     pub fn count(&self) -> usize {
@@ -155,20 +267,57 @@ impl Policy {
         true
     }
 
-    pub fn reject(&self, session: &Session, max_body: Option<usize>) -> Option<u16> {
-        if !self.allow.is_empty() || !self.block.is_empty() || self.max_rate.is_some() {
-            let Some(ip) = session
-                .as_downstream()
-                .client_addr()
-                .and_then(|x| x.as_inet())
-                .map(|x| x.ip())
-            else {
+    pub fn reject(
+        &self,
+        session: &Session,
+        max_body: Option<usize>,
+        site: Option<&Self>,
+        request: &mut admission::Request,
+    ) -> Option<u16> {
+        let peer = session
+            .as_downstream()
+            .client_addr()
+            .and_then(|x| x.as_inet())
+            .map(|x| x.ip().to_canonical());
+        request.client = peer;
+        if self
+            .ingress
+            .max_header
+            .is_some_and(|max| session.as_downstream().to_h1_raw().len() > max)
+        {
+            return Some(431);
+        }
+        if self.real_ip_enabled()
+            && let Some(direct) = peer
+        {
+            let Some(client) = self.client(direct, &session.req_header().headers) else {
+                return Some(400);
+            };
+            request.client = Some(client);
+        }
+        if (!self.allow.is_empty() || !self.block.is_empty())
+            && !request.client.is_some_and(|ip| self.permitted(ip))
+        {
+            return Some(403);
+        }
+        if self.max_memory.is_some_and(admission::overloaded) {
+            return Some(503);
+        }
+        if let Some(max) = self.max_requests {
+            request.permit = Slot::acquire(&self.requests, max);
+            if request.permit.is_none() {
+                return Some(503);
+            }
+        }
+        if site.is_some_and(|p| !p.site_available(session)) {
+            return Some(503);
+        }
+        if self.max_rate.is_some() || site.is_some_and(|p| p.max_rate.is_some()) {
+            let Some(ip) = request.client else {
                 return Some(403);
             };
-            if !self.permitted(ip) {
-                return Some(403);
-            }
-            if !self.charge(ip, Instant::now()) {
+            let now = Instant::now();
+            if !self.charge(ip, now) || site.is_some_and(|p| !p.charge(ip, now)) {
                 return Some(429);
             }
         }
@@ -238,9 +387,61 @@ mod tests {
     }
 
     #[test]
+    fn trust_chain_stops_at_first_untrusted_hop() {
+        let direct = "::ffff:127.0.0.1".parse().unwrap();
+        let mut policy = Policy::default();
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            "invalid, ::ffff:192.0.2.1".parse().unwrap(),
+        );
+        headers.append("x-forwarded-for", "2001:db8::1".parse().unwrap());
+        assert_eq!(
+            policy.client(direct, &headers),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        policy.parse(&["trusted_proxy", "127.0.0.0/8"]).unwrap();
+        assert_eq!(
+            policy.client(direct, &headers),
+            Some("2001:db8::1".parse().unwrap())
+        );
+        policy.parse(&["trusted_proxy", "2001:db8::/32"]).unwrap();
+        assert_eq!(
+            policy.client(direct, &headers),
+            Some("192.0.2.1".parse().unwrap())
+        );
+        headers.append("x-forwarded-for", "10.0.0.1,".parse().unwrap());
+        assert_eq!(policy.client(direct, &headers), None);
+    }
+
+    #[test]
+    fn real_ip_requires_explicit_trust_and_an_unambiguous_header() {
+        let mut policy = Policy::default();
+        policy.parse(&["real_ip", "X-Real-IP"]).unwrap();
+        assert!(policy.validate().is_err());
+        assert!(policy.parse(&["real_ip", "X-Forwarded-For"]).is_err());
+        policy.parse(&["trusted_proxy", "127.0.0.1"]).unwrap();
+        policy.validate().unwrap();
+        let direct = "127.0.0.1".parse().unwrap();
+        let mut fields = http::HeaderMap::new();
+        assert_eq!(policy.client(direct, &fields), Some(direct));
+        for _ in 0..2 {
+            fields.append("x-real-ip", "192.0.2.1".parse().unwrap());
+        }
+        assert_eq!(policy.client(direct, &fields), None);
+    }
+
+    #[test]
     fn rejects_invalid_and_duplicate_limits() {
         for value in [
             "limit body 0",
+            "limit memory 0MB",
+            "limit header 0",
+            "limit requests -2",
+            "trusted_proxy host.example",
+            "real_ip Authorization",
+            "timeout header 0s",
+            "timeout keepalive 200000s",
             "limit body 2TB",
             "limit rate 1",
             "limit connections 0",

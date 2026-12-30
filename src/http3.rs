@@ -22,7 +22,7 @@ use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::{Plainroute, config::Config, content::Content};
+use crate::{Plainroute, admission::Ingress, config::Config, content::Content};
 
 type Active = watch::Receiver<Arc<Config>>;
 type Shutdown = watch::Receiver<bool>;
@@ -183,9 +183,10 @@ async fn accept(ep: Endpoint, addr: SocketAddr, active: Active, mut stop: Shutdo
                 let proxy=proxy.clone();
                 let mut shutdown=stop.clone();
                 connections.spawn(async move{
+                    let limits = permit.ingress;
                     let _permit=permit;
                     let Ok(conn)=(tokio::select!{_=shutdown.changed()=>return,c=incoming=>c}) else{return};
-                    let _=connection(conn,addr,proxy,shutdown).await;
+                    let _=connection(conn,addr,proxy,shutdown,limits).await;
                 });
             }
         }
@@ -220,10 +221,11 @@ async fn connection(
     local: SocketAddr,
     proxy: Proxy,
     mut stop: Shutdown,
+    limits: Ingress,
 ) -> StreamResult {
     let digest = metadata(conn.remote_address(), local);
     let mut h3 = h3::server::builder()
-        .max_field_section_size(64 * 1024)
+        .max_field_section_size(u64::from(limits.max_fields()))
         .build(h3_quinn::Connection::new(conn))
         .await?;
     let (a, b) = tokio::io::duplex(65536);
@@ -253,6 +255,7 @@ async fn connection(
         let _ = driver.await;
     });
     let mut streams = JoinSet::new();
+    let mut idle = limits.header.or(limits.keepalive);
     loop {
         tokio::select! {
             _=stop.changed()=>{
@@ -261,10 +264,12 @@ async fn connection(
                 break;
             }
             _=bridge.join_next()=>break,
+            _=tokio::time::sleep(idle.unwrap_or_default()), if streams.is_empty() && idle.is_some()=>break,
             Some(_)=streams.join_next(), if !streams.is_empty()=>continue,
             stream=h3.accept()=>{
                 let Some(stream)=stream? else{break};
-                streams.spawn(forward(stream,client.clone()));
+                idle = limits.keepalive;
+                streams.spawn(forward(stream,client.clone(),limits.header));
             }
         }
     }
@@ -274,8 +279,12 @@ async fn connection(
 async fn forward(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     client: h2::client::SendRequest<Bytes>,
+    header_timeout: Option<Duration>,
 ) -> StreamResult {
-    let (mut req, stream) = resolver.resolve_request().await?;
+    let (mut req, stream) = match header_timeout {
+        Some(duration) => tokio::time::timeout(duration, resolver.resolve_request()).await??,
+        None => resolver.resolve_request().await?,
+    };
     let (mut send, mut recv) = stream.split();
     *req.version_mut() = http::Version::HTTP_2;
     // HEADERS with END_STREAM distinguishes a cacheable request from a

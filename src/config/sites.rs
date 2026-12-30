@@ -12,6 +12,8 @@ use std::time::Duration;
 
 #[derive(Debug, Default)]
 pub struct Site {
+    pub name: String,
+    pub policy: crate::policy::Policy,
     pub connect: Option<Duration>,
     pub read: Option<Duration>,
     pub write: Option<Duration>,
@@ -108,6 +110,7 @@ pub fn parse<'a>(
                 }
                 *field = Some(parse_duration(value, "timeout").map_err(|e| err(&e))?);
             }
+            ["limit", "rate" | "connections", ..] => site.policy.parse(&p).map_err(err)?,
             ["limit", "body", value] => {
                 once("limit body")?;
                 site.body = Some(match *value {
