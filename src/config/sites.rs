@@ -13,6 +13,8 @@ use std::time::Duration;
 #[derive(Debug, Default)]
 pub struct Site {
     pub name: String,
+    pub auth: Option<crate::auth::Auth>,
+    pub route_auth: bool,
     pub metrics: Option<std::sync::Arc<crate::metrics::Metrics>>,
     pub policy: crate::policy::Policy,
     pub connect: Option<Duration>,
@@ -39,7 +41,7 @@ impl Site {
 
 pub struct Block<'a> {
     pub names: Vec<&'a str>,
-    pub routes: Vec<(usize, &'a str, Vec<&'a str>)>,
+    pub routes: Vec<super::matcher::Pending<'a>>,
     pub site: Site,
     pub https: Option<(usize, Vec<&'a str>)>,
 }
@@ -60,7 +62,7 @@ pub fn parse<'a>(
     let mut routes = Vec::new();
     let mut https = None;
     let mut seen = std::collections::HashSet::new();
-    for (number, line) in lines {
+    while let Some((number, line)) = lines.next() {
         let p: Vec<_> = line.split_whitespace().collect();
         let err = |e: &str| format!("line {number}: {e}");
         let mut once = |key: &'static str| {
@@ -88,16 +90,25 @@ pub fn parse<'a>(
                     https,
                 });
             }
+            ["auth", ..] => {
+                once("auth")?;
+                site.auth = Some(crate::auth::Auth::parse(&p, dir).map_err(|e| err(&e))?);
+            }
+            ["route", _, "{"] | ["route", "regex", _, "{"] => {
+                let route = super::matcher::Conditions::parse(number, &p, lines, dir)?;
+                site.route_auth |= route.3.as_ref().is_some_and(|c| c.auth.is_some());
+                routes.push(route);
+            }
             ["proxy", target @ ..]
                 if !target.is_empty() && !matches!(target, ["static", _, ..]) =>
             {
-                routes.push((number, "/", target.to_vec()))
+                routes.push((number, "/", target.to_vec(), None))
             }
-            ["static", _, ..] => routes.push((number, "/", p)),
+            ["static", _, ..] => routes.push((number, "/", p, None)),
             ["route", path, "->", target @ ..]
                 if path.starts_with('/') && !target.is_empty() && !path.contains('?') =>
             {
-                routes.push((number, *path, target.to_vec()))
+                routes.push((number, *path, target.to_vec(), None))
             }
             ["timeout", kind, value] => {
                 let field = match *kind {

@@ -1,6 +1,7 @@
 mod access_log;
 mod acme;
 mod admission;
+mod auth;
 mod config;
 mod content;
 mod control;
@@ -46,6 +47,7 @@ struct RequestContext {
     upstream: Option<pool::Selection>,
     content: content::Exchange,
     used: usize,
+    protected: bool,
     started: Instant,
     admission: admission::Request,
     id: Option<http::HeaderValue>,
@@ -83,6 +85,7 @@ impl ProxyHttp for Plainroute {
             upstream: None,
             content: Default::default(),
             used: 0,
+            protected: false,
             started: Instant::now(),
             admission: Default::default(),
             id: None,
@@ -218,6 +221,12 @@ impl ProxyHttp for Plainroute {
             rules::upgrade(session, name, code, port).await?;
             return Ok(true);
         }
+        if let Some(auth) = ctx.site.as_ref().and_then(|s| s.auth.as_ref()) {
+            ctx.protected = true;
+            if auth.reject(session, ctx.https).await? {
+                return Ok(true);
+            }
+        }
         let rules = ctx.site.as_ref().map_or(&ctx.config.rules, |s| &s.rules);
         if !rules.is_empty() && rules::apply(rules, session, ctx.https).await? {
             return Ok(true);
@@ -233,20 +242,46 @@ impl ProxyHttp for Plainroute {
         }
         let host = matched.unwrap_or_else(|| headers::authority(session.req_header()));
         let path = session.req_header().uri.path();
-        let Some(index) = ctx.config.find_route(host, path) else {
+        // A static root decodes file names and an application may normalize
+        // its own paths. Keep ambiguous aliases away from an unguarded fallback.
+        if ctx.site.as_ref().is_some_and(|s| s.route_auth) && !auth::canonical_path(path) {
+            crate::headers::error(session, 400).await?;
+            return Ok(true);
+        }
+        let Some(index) = ctx
+            .config
+            .select_route(host, path, Some(session.req_header()))
+        else {
             crate::headers::error(session, 404).await?;
             return Ok(true);
         };
         let route = &ctx.config.routes[index];
+        let conditions = route.conditions.as_ref();
+        if let Some(auth) = conditions.and_then(|c| c.auth.as_ref()) {
+            ctx.protected = true;
+            if auth.reject(session, ctx.https).await? {
+                return Ok(true);
+            }
+        }
         match &route.target {
             Target::Static(site) => {
-                site.serve(session, &route.path_prefix, &ctx.config.content, ctx.https)
+                let bypass;
+                let content =
+                    if ctx.protected || conditions.is_some_and(|r| r.conditional() || r.regex()) {
+                        bypass = content::Content::default();
+                        &bypass
+                    } else {
+                        &ctx.config.content
+                    };
+                site.serve(session, &route.path_prefix, content, ctx.https)
                     .await?;
                 return Ok(true);
             }
             // Pin the peer and Host for the entire request, including connection reuse.
             Target::Proxy(pool) => {
-                if ctx.config.content.enabled()
+                if !ctx.protected
+                    && conditions.is_none()
+                    && ctx.config.content.enabled()
                     && ctx
                         .content
                         .proxy(session, &ctx.config.content, ctx.https)
@@ -298,6 +333,9 @@ impl ProxyHttp for Plainroute {
             "X-Forwarded-Proto",
             if ctx.https { "https" } else { "http" },
         )?;
+        if ctx.protected {
+            upstream_request.remove_header("Authorization");
+        }
         if let Some(site) = &ctx.site {
             site.headers.upstream(upstream_request, session)?;
         }

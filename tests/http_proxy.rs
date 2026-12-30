@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod admission;
+mod auth;
+mod conditional;
 mod configuration;
 mod content;
 mod migration;

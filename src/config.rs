@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod matcher;
 mod sites;
 mod upstreams;
 use crate::pool::Pool;
@@ -43,6 +44,7 @@ pub struct Route {
     pub host: String,
     pub path_prefix: String,
     pub target: Target,
+    pub conditions: Option<Arc<matcher::Conditions>>,
 }
 
 #[derive(Debug)]
@@ -131,11 +133,15 @@ impl Config {
                         if let Some((line, args)) = &block.https {
                             certificates.push((*line, name, args.clone()));
                         }
-                        for (line, path, target) in &block.routes {
-                            if !seen.insert((key.clone(), *path)) {
+                        for (line, path, target, conditions) in &block.routes {
+                            if !conditions
+                                .as_ref()
+                                .is_some_and(|c| c.conditional() || c.regex())
+                                && !seen.insert((key.clone(), *path))
+                            {
                                 return Err(format!("line {line}: duplicate route"));
                             }
-                            pending.push((*line, name, *path, target.clone()));
+                            pending.push((*line, name, *path, target.clone(), conditions.clone()));
                         }
                     }
                 }
@@ -269,7 +275,7 @@ impl Config {
                     if !seen.insert(key) {
                         return Err(format!("line {line_number}: duplicate route"));
                     }
-                    pending.push((line_number, *host, *path_prefix, target.to_vec()));
+                    pending.push((line_number, *host, *path_prefix, target.to_vec(), None));
                 }
                 _ => {
                     return Err(format!(
@@ -343,10 +349,11 @@ impl Config {
             return Err("at least one route is required".to_owned());
         }
         let mut routes = Vec::with_capacity(pending.len());
-        for (line, host, path, target) in pending {
+        for (line, host, path, target, conditions) in pending {
             let target = parse_target(&target, dir, &pools)
                 .map_err(|message| format!("line {line}: {message}"))?;
             routes.push(Route {
+                conditions,
                 host: host.to_ascii_lowercase(),
                 path_prefix: path.to_owned(),
                 target,
@@ -359,7 +366,17 @@ impl Config {
             by_host.entry(route.host.clone()).or_default().push(index);
         }
         for group in by_host.values_mut() {
-            group.sort_unstable_by_key(|&i| std::cmp::Reverse(routes[i].path_prefix.len()));
+            // Prefer longest explicit prefixes, then regexes in file order,
+            // then the root fallback. More specific predicates precede defaults.
+            group.sort_by_key(|&i| {
+                let r = &routes[i];
+                let rule = r.conditions.as_ref();
+                (
+                    std::cmp::Reverse(r.path_prefix.len()),
+                    !rule.is_some_and(|c| c.regex()),
+                    !rule.is_some_and(|c| c.conditional() && !c.regex()),
+                )
+            });
         }
         Ok(Self {
             by_host,
@@ -418,11 +435,28 @@ impl Config {
         Ok(())
     }
 
-    pub fn find_route(&self, host: &str, path: &str) -> Option<usize> {
+    #[cfg(test)]
+    fn find_route(&self, host: &str, path: &str) -> Option<usize> {
+        self.select_route(host, path, None)
+    }
+
+    pub fn select_route(
+        &self,
+        host: &str,
+        path: &str,
+        request: Option<&pingora::http::RequestHeader>,
+    ) -> Option<usize> {
+        let matches = |route: &Route| {
+            path_matches(&route.path_prefix, path)
+                && route
+                    .conditions
+                    .as_ref()
+                    .is_none_or(|c| c.matches(path, request))
+        };
         let host = host.split(':').next().unwrap_or(host);
         if let [route] = self.routes.as_slice() {
             return ((route.host == "*" || route.host.eq_ignore_ascii_case(host))
-                && path_matches(&route.path_prefix, path))
+                && matches(route))
             .then_some(0);
         }
         let lower;
@@ -437,7 +471,7 @@ impl Config {
                 .get(name)?
                 .iter()
                 .copied()
-                .find(|&i| path_matches(&self.routes[i].path_prefix, path))
+                .find(|&i| matches(&self.routes[i]))
         };
         // A selected site owns its entire namespace. Wildcard legacy routes
         // remain available only to legacy hosts.

@@ -321,20 +321,20 @@ fn compile(lines: &[Line]) -> Result<Expanded, String> {
     let mut template = Template::default();
     let mut body = Vec::new();
     let mut lines = lines.iter();
-    let mut inside = false;
+    let mut depth = 0usize;
     while let Some(line) = lines.next() {
         let mut words = line.text.split_whitespace();
         if words.next() != Some("snippet") {
             if line.text == "}" {
-                inside = false;
+                depth = depth.saturating_sub(1);
             }
-            if matches!(line.text.split_whitespace().next(), Some("site" | "pool")) {
-                inside = true;
+            if line.text.split_whitespace().last() == Some("{") {
+                depth += 1;
             }
             body.push(line);
             continue;
         }
-        if inside {
+        if depth > 0 {
             return Err(line.origin.error("snippets must be declared at top level"));
         }
         let Some(name) = words.next().filter(|name| {
