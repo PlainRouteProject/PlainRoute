@@ -17,7 +17,7 @@ use tokio::runtime::{Builder, Handle};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::{Plainroute, config::Config};
+use crate::{Active, Plainroute};
 
 // Keep a connection and its upstream pool on one reactor for their lifetime.
 // The control runtime still owns the listener, reloads and the shutdown deadline.
@@ -35,13 +35,13 @@ pub(super) struct Workers {
 }
 
 impl Workers {
-    pub fn start(count: usize, config: watch::Receiver<Arc<Config>>) -> Result<Self, String> {
+    pub fn start(count: usize, config: Active) -> Result<Self, String> {
         let mut pool = Self {
             workers: Vec::with_capacity(count),
             next: 0,
         };
         let conf = Arc::new(ServerConf {
-            upstream_keepalive_pool_size: config.borrow().idle_pool,
+            upstream_keepalive_pool_size: config.load().idle_pool,
             ..Default::default()
         });
         for i in 0..count {

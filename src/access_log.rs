@@ -192,16 +192,12 @@ impl Settings {
             && event.id.is_none()
             && !event.real
         {
-            record(format_args!(
-                "access method={} host={:?} path={:?} status={} upstream={} duration_ms={} error={}",
-                event.method,
-                event.host,
-                event.path,
-                event.status,
-                Peer(event.upstream),
-                event.elapsed.as_millis(),
-                event.error
-            ));
+            LINES.with_borrow_mut(|lines| {
+                event.append_text(lines);
+                if lines.len() >= BATCH_BYTES {
+                    flush(lines)
+                }
+            });
             return;
         }
         let line = event.render(format);
@@ -251,6 +247,37 @@ pub struct Event<'a> {
     pub real: bool,
 }
 impl Event<'_> {
+    // Default access logs are written directly into the worker's batch. Keep
+    // Debug escaping for untrusted strings and reuse IP formatting on keepalive.
+    fn append_text(&self, out: &mut String) {
+        thread_local! {
+            static LAST_PEER: RefCell<(Option<SocketAddr>,String)> = const {RefCell::new((None,String::new()))};
+        }
+        let mut number = itoa::Buffer::new();
+        out.push_str("access method=");
+        out.push_str(self.method);
+        let _ = write!(out, " host={:?} path={:?} status=", self.host, self.path);
+        out.push_str(number.format(self.status));
+        out.push_str(" upstream=");
+        if let Some(addr) = self.upstream {
+            LAST_PEER.with_borrow_mut(|(last, text)| {
+                if *last != Some(addr) {
+                    *last = Some(addr);
+                    text.clear();
+                    let _ = write!(text, "{addr}");
+                }
+                out.push_str(text);
+            });
+        } else {
+            out.push('-')
+        }
+        out.push_str(" duration_ms=");
+        out.push_str(number.format(self.elapsed.as_millis()));
+        out.push_str(" error=");
+        out.push_str(self.error);
+        out.push('\n');
+    }
+
     fn render(&self, format: &Format) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -414,5 +441,43 @@ impl Logs {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_log_preserves_escaping_and_updates_cached_peer() {
+        for upstream in [
+            Some("[::1]:80".parse().unwrap()),
+            None,
+            Some("127.0.0.1:8000".parse().unwrap()),
+        ] {
+            let event = Event {
+                method: "GET",
+                host: "localhost",
+                path: "/a\"b\nc",
+                site: "-",
+                status: 200,
+                upstream,
+                elapsed: Duration::from_millis(12),
+                error: "-",
+                client: None,
+                id: None,
+                real: false,
+            };
+            let mut line = String::new();
+            event.append_text(&mut line);
+            assert_eq!(
+                line,
+                format!(
+                    "access method=GET host={:?} path={:?} status=200 upstream={} duration_ms=12 error=-\n",
+                    event.host,
+                    event.path,
+                    Peer(upstream)
+                )
+            );
+        }
     }
 }

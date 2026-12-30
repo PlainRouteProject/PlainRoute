@@ -24,7 +24,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::{Plainroute, admission::Ingress, config::Config, content::Content};
 
-type Active = watch::Receiver<Arc<Config>>;
+use crate::Active;
 type Shutdown = watch::Receiver<bool>;
 type Proxy = Arc<HttpProxy<Plainroute>>;
 type StreamResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -168,7 +168,7 @@ impl Server {
 async fn accept(ep: Endpoint, addr: SocketAddr, active: Active, mut stop: Shutdown) {
     let proxy = Arc::new(http_proxy(
         &Arc::new(ServerConf {
-            upstream_keepalive_pool_size: active.borrow().idle_pool,
+            upstream_keepalive_pool_size: active.load().idle_pool,
             ..Default::default()
         }),
         Plainroute {
@@ -182,7 +182,7 @@ async fn accept(ep: Endpoint, addr: SocketAddr, active: Active, mut stop: Shutdo
             Some(_)=connections.join_next(),if !connections.is_empty()=>continue,
             incoming=ep.accept()=>{
                 let Some(incoming)=incoming else {break};
-                let Some(permit)=active.borrow().policy.connection() else {incoming.refuse();continue};
+                let Some(permit)=active.load().policy.connection() else {incoming.refuse();continue};
                 let proxy=proxy.clone();
                 let mut shutdown=stop.clone();
                 connections.spawn(async move{

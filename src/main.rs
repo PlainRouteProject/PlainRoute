@@ -30,10 +30,12 @@ use pingora::proxy::FailToProxy;
 
 use config::{Config, Target};
 use pool::Upstream;
-use tokio::sync::watch;
+// Publish a complete generation at once. Readers keep their original snapshot
+// for the entire exchange without contending on a watch channel's shared lock.
+type Active = Arc<arc_swap::ArcSwap<Config>>;
 
 struct Plainroute {
-    config: watch::Receiver<Arc<Config>>,
+    config: Active,
 }
 
 struct RequestContext {
@@ -74,7 +76,7 @@ impl ProxyHttp for Plainroute {
 
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
-            config: Arc::clone(&self.config.borrow()),
+            config: self.config.load_full(),
             https: false,
             site: None,
             upstream: None,

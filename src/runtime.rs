@@ -105,17 +105,17 @@ pub async fn serve(
             .map_or(1, usize::from)
             .min(8)
     });
-    let (active, config) = watch::channel(Arc::new(config));
-    let mut workers = Workers::start(count, config)?;
+    let active = Arc::new(arc_swap::ArcSwap::from_pointee(config));
+    let mut workers = Workers::start(count, Arc::clone(&active))?;
     let (shutdown, shutdown_rx) = watch::channel(false);
     let mut quic = crate::http3::Server::default();
     let mut renewals = crate::acme::Renewals::default();
     {
-        let config = active.borrow();
+        let config = active.load();
         quic.update(
             &config,
             config.listeners.bound(),
-            active.subscribe(),
+            Arc::clone(&active),
             shutdown_rx.clone(),
         )?;
         renewals.update(&config.listeners.automatic);
@@ -132,7 +132,7 @@ pub async fn serve(
     print!("{startup}");
 
     let stop = loop {
-        let current = Arc::clone(&active.borrow());
+        let current = active.load_full();
         let change = tokio::select! {
             result = &mut signal => {
                 result.map_err(|e| format!("shutdown signal: {e}"))?;
@@ -151,7 +151,7 @@ pub async fn serve(
                 if let Err(error) = quic.update(
                     &config,
                     config.listeners.bound(),
-                    active.subscribe(),
+                    Arc::clone(&active),
                     shutdown_rx.clone(),
                 ) {
                     eprintln!("reload failed: {error}");
@@ -165,7 +165,7 @@ pub async fn serve(
                 listeners = replacement;
                 renewals.update(&config.listeners.automatic);
                 checks.update(&config.pools);
-                active.send_replace(config);
+                active.store(config);
                 for listener in &listeners {
                     eprintln!("configuration reloaded: listening on {}", listener.addr);
                 }
@@ -182,7 +182,7 @@ pub async fn serve(
     shutdown.send_replace(true);
     drop(renewals);
     workers.cleanup().await;
-    let limit = active.borrow().shutdown_timeout;
+    let limit = active.load().shutdown_timeout;
     eprintln!("shutdown started: draining connections for up to {limit:?}");
     let acknowledge = async {
         if let Some(request) = stop {
