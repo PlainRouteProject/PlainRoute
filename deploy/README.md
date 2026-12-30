@@ -6,10 +6,10 @@ The sample configuration serves `/srv/plainroute` on port 8080. Replace it with 
 
 The [published image](https://hub.docker.com/r/miladsade96/plainroute) targets `linux/amd64`. Use `docker pull miladsade96/plainroute:latest` to try the newest stable release. For deployments, choose a [version tag](https://hub.docker.com/r/miladsade96/plainroute/tags) or pin a digest. Pulling an update leaves running containers unchanged. Recreate the container to use the new image.
 
-The following commands use the sample configuration in this repository. For a backend on a shared network, see the [reverse proxy example](../docs/docker-hub.md#proxy-an-application).
+The following commands use the sample configuration in this repository. For a backend on a shared network, see the [reverse proxy example](https://plainrouteproject.github.io/PlainRoute/docker-hub.html#proxy-an-application).
 
 ```sh
-image=miladsade96/plainroute:v0.2.1
+image=miladsade96/plainroute:v0.3.0
 docker pull "$image"
 docker run --name plainroute -d -p 127.0.0.1:8080:8080 \
   -v "$PWD/deploy:/etc/plainroute:ro" \
@@ -23,7 +23,7 @@ docker rm plainroute
 
 The image runs as UID and GID 10001. Give that user read access to configuration, site files and any mounted certificates. Mount the whole configuration directory so atomic file replacements are visible. Keep private keys outside web roots. The state volume holds the ACME cache. For HTTP/3, publish UDP and TCP on the same HTTPS port. Use the same external and internal port to keep `Alt-Svc` accurate. A backend at `127.0.0.1` runs in the same container. Use the backend's service name for another container on the same Docker network.
 
-For [per-site logs](../docs/sites.md#limits-headers-and-logs), choose writable paths such as `access_log /var/lib/plainroute/app.access.log` and `error_log /var/lib/plainroute/app.error.log`. The example above mounts a persistent volume there. Relative paths resolve under the read-only configuration directory. Reload after rotating log files.
+For [per-site logs](https://plainrouteproject.github.io/PlainRoute/sites.html#limits-headers-and-logs), choose writable paths such as `access_log /var/lib/plainroute/app.access.log` and `error_log /var/lib/plainroute/app.error.log`. The example above mounts a persistent volume there. Relative paths resolve under the read-only configuration directory. Reload after rotating log files.
 
 ### Build locally
 

@@ -1,0 +1,121 @@
+/* Keep mdBook's theme picker, layout and keyboard controls. */
+:root {
+    --content-max-width: 800px;
+    --sidebar-target-width: 284px;
+    --menu-bar-height: 56px;
+}
+
+.light {
+    --fg: #182833;
+    --sidebar-bg: #f5f8fa;
+    --sidebar-fg: #364853;
+    --links: #006a67;
+    --sidebar-active: var(--links);
+    --sidebar-header-border-color: var(--links);
+    --inline-code-color: #075d68;
+    --icons: #576977;
+}
+
+.navy {
+    --bg: #111d26;
+    --fg: #e2ebef;
+    --sidebar-bg: #0c171f;
+    --sidebar-fg: #c4d2da;
+    --links: #67dfcc;
+    --sidebar-active: var(--links);
+    --sidebar-header-border-color: var(--links);
+    --inline-code-color: #81ded2;
+    --icons: #b7c5d0;
+}
+
+.menu-title {
+    font-size: 1.8rem;
+    font-weight: 700;
+    letter-spacing: -.035em;
+    color: var(--fg);
+}
+
+.menu-title::before, .cover::after {
+    content: "";
+    background: currentColor;
+    mask: url("../assets/logo-white.svg") center / contain no-repeat;
+}
+
+.menu-title::before {
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: .4em;
+    width: 1.5em;
+    height: 1.5em;
+}
+
+.sidebar .sidebar-scrollbox { padding: 18px 16px; }
+.chapter li.chapter-item { margin-block-start: 2px; }
+.chapter .on-this-page li a { padding-block: .2em; }
+.chapter li a { padding: .5em .8em; flex-grow: 1; border-radius: 6px; }
+.chapter li a.active, .chapter li a:hover {
+    background: color-mix(in srgb, var(--sidebar-active) 10%, transparent);
+}
+.chapter li a.active { font-weight: bold; }
+.chapter li.part-title {
+    margin: 1.8em 1em .45em;
+    font-size: 1.15rem;
+    line-height: 1.6;
+    color: var(--sidebar-fg);
+    letter-spacing: .1em;
+    text-transform: uppercase;
+}
+
+.content main { padding-block-start: 1em; }
+.content main h1, .content main h2 { letter-spacing: -.035em; line-height: 1.22; }
+.content main h2 { margin-block-start: 1.7em; }
+.content p, .content li { line-height: 1.65; }
+.content li + li { margin-block-start: .45em; }
+.content pre > code { padding: 1.25em; line-height: 1.65; border-radius: 8px; }
+.content table { margin: 0; width: 100%; text-align: left; }
+.content th, .content td { padding: .65em .85em; line-height: 1.5; }
+.content p:has(img[alt="Plainroute tunnel logo"]) { display: none; }
+
+.cover {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1em;
+    padding: clamp(20px, 4vw, 42px);
+    --fg: #ffffff;
+    --links: #e0efef;
+    background: #102932;
+    color: #e0efef;
+    border-radius: 14px;
+}
+.cover::after { width: 28%; aspect-ratio: 1; color: #75e6cd; }
+.cover-copy { max-width: 27em; }
+.cover h1 { margin: 0; font-size: clamp(3.2rem, 5vw, 5.2rem); }
+.cover p:last-child {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .75em 1.4em;
+    margin: 1.5em 0 0;
+}
+.cover p a { font-size: 1.48rem; font-weight: bold; }
+.cover p a:first-child {
+    padding: .65em 1.15em;
+    color: #102932;
+    background: #75e6cd;
+    border-radius: 6px;
+}
+@media (max-width: 640px) {
+    .cover::after { display: none; }
+    .content main { padding-block-start: .5em; }
+    .content pre > code { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .content th, .content td { padding: .5em; overflow-wrap: anywhere; }
+}
+@media (max-width: 430px) {
+    .menu-title { font-size: 0; }
+    .menu-title::before { width: 28px; height: 28px; }
+}
+@media print {
+    .cover { --fg: black; --links: black; display: block; color: black; background: none; padding: 0; }
+    .cover p a, .cover .header { color: black; }
+}

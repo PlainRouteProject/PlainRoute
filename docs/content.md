@@ -11,7 +11,7 @@ route * /api -> http://127.0.0.1:3000
 route * / -> static ./public
 ```
 
-With the [example site](../public/index.html) and the config file in the project root, run this request twice to check compression and cache reuse.
+With the [example site](https://github.com/PlainRouteProject/PlainRoute/blob/main/public/index.html) and the config file in the project root, run this request twice to check compression and cache reuse.
 
 ```sh
 curl -sS -H 'Accept-Encoding: gzip' -D - -o /dev/null http://127.0.0.1:8080/

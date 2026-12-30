@@ -9,9 +9,9 @@
 
 Plainroute is a Rust HTTP and HTTPS reverse proxy and static file server with a small, readable configuration format.
 
-**v0.3.0 source build** · [Example](plainroute.production.conf) · [Configuration reuse](docs/configuration.md) · [Nginx migration](docs/migration.md) · [Traffic limits](docs/policy.md) · [Logs, health probes and Grafana](docs/operations.md) · [Load and soak tests](https://github.com/PlainRouteProject/PlainRoute/blob/main/benchmarks/validation.md)
+**[Documentation](https://plainrouteproject.github.io/PlainRoute/)** · [Quick start](https://plainrouteproject.github.io/PlainRoute/quick-start.html) · [Example](plainroute.production.conf) · [Configuration reuse](docs/configuration.md) · [Nginx migration](docs/migration.md) · [Traffic limits](docs/policy.md) · [Logs, health probes and Grafana](docs/operations.md) · [Load and soak tests](https://github.com/PlainRouteProject/PlainRoute/blob/main/benchmarks/validation.md)
 
-Try the example with `cargo run --locked -- check plainroute.production.conf`. It uses two loopback backends and one shared settings block. The published v0.2.1 packages predate these directives.
+Try the example with `cargo run --locked -- check plainroute.production.conf`. It uses two loopback backends and one shared settings block.
 
 ```text
 listen 127.0.0.1:8080
@@ -31,7 +31,7 @@ Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` header
 
 ## Multiple sites
 
-[Download v0.2.1 for Linux or Windows](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.2.1) and [verify the package](docs/releases.md#installing-a-release). Both archives include the [multi-site example](plainroute.sites.conf).
+[Download v0.3.0 for Linux or Windows](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.3.0) and [verify the package](docs/releases.md#installing-a-release). Both archives include the [multi-site example](plainroute.sites.conf).
 
 Group aliases and their policies in a `site` block. This example uses a PEM pair covering both names. Plainroute listens on IPv4 ports 80 and 443 and redirects HTTP requests to the matching HTTPS name.
 
@@ -55,7 +55,7 @@ Run the bundled site on [http://127.0.0.1:8080](http://127.0.0.1:8080/) without 
 docker run --rm --pull=always -p 127.0.0.1:8080:8080 miladsade96/plainroute:latest
 ```
 
-Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plainroute), `latest` tracks the highest stable release for Linux x86-64. Pin a version such as `miladsade96/plainroute:v0.2.1` or a digest for repeatable deployments. See the [Docker quickstart](docs/docker-hub.md) to proxy another container.
+Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plainroute), `latest` tracks the highest stable release for Linux x86-64. Pin a version such as `miladsade96/plainroute:v0.3.0` or a digest for repeatable deployments. See the [Docker quickstart](docs/docker-hub.md) to proxy another container.
 
 ## Configuration guides
 
@@ -70,6 +70,8 @@ Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plain
 
 ## Static files
 
+<!-- ANCHOR: static-files -->
+
 Point a route at a directory to serve a website. Plainroute resolves relative paths from the configuration file's directory. Absolute paths also work. Both forms must be free of spaces and `#`.
 
 ```text
@@ -77,7 +79,7 @@ listen 127.0.0.1:8080
 route * / -> static ./public
 ```
 
-Try [plainroute.static.conf](plainroute.static.conf) with the included [example site](public/index.html). Run `cargo run --locked -- run plainroute.static.conf` and open [http://127.0.0.1:8080/](http://127.0.0.1:8080/). The example runs without a backend.
+Try [plainroute.static.conf](https://github.com/PlainRouteProject/PlainRoute/blob/main/plainroute.static.conf) with the included [example site](https://github.com/PlainRouteProject/PlainRoute/blob/main/public/index.html). Run `cargo run --locked -- run plainroute.static.conf` and open [http://127.0.0.1:8080/](http://127.0.0.1:8080/). The example runs without a backend.
 
 Directory requests use `index.html` by default. To try several files in order, use `route * / -> static ./public index index.html index.htm`.
 
@@ -103,6 +105,8 @@ Website routes use the same host and prefix matching rules as proxy routes. Stat
 Plainroute accepts `GET` and `HEAD`, sets the MIME type from the file extension and uses `application/octet-stream` for unknown types. Other methods return `405`. It streams regular files, never lists directories, and rejects hidden path components, parent traversal and encoded separators. Use a dedicated public directory. Keep configuration files, keys and private data outside it.
 
 The `check` and `reload` commands open each configured root. The optional `spa` flag also requires a readable root `index.html`. An invalid reload keeps the previous routes. Changes to individual files take effect on the next request. Reload after replacing the directory itself.
+
+<!-- ANCHOR_END: static-files -->
 
 ## Performance and workers
 
@@ -180,6 +184,8 @@ Run two local HTTP services with a working `/health` endpoint on ports 3000 and 
 
 ## Reload and graceful shutdown
 
+<!-- ANCHOR: reload -->
+
 Start with `plainroute run`. The default file is `plainroute.conf`. From another terminal, run `plainroute check` to validate edits and `plainroute reload` to apply them. Run `plainroute stop` to start draining requests. With a custom file, use the same path for each command.
 
 ```powershell
@@ -205,6 +211,8 @@ Plainroute validates the whole file, resolves upstream names and binds any new l
 Each request keeps its original route and timeouts until completion. The next request on a keep-alive connection uses the new configuration. Unchanged pools keep their probe tasks and round-robin position. When membership changes, servers with the same host, resolved address and health settings in the same named pool keep their health state. New checked servers wait for their first successful probe.
 
 The `stop` command acknowledges the start of shutdown. Plainroute stops accepting connections, closes idle connections and exits when active requests finish or the shutdown timeout expires. Ctrl+C and Unix SIGTERM also start graceful shutdown. The local control channel uses a Windows named pipe or Unix domain socket. No management port is needed. Use the same user and configuration path for control commands, even when the file is temporarily missing or invalid.
+
+<!-- ANCHOR_END: reload -->
 
 ## Development
 
@@ -237,6 +245,18 @@ The Docker `run` command uses `plainroute.docker.conf`, publishes port 8080 on t
 For a quick local test, start a backend on port 3000 and send a request with `Host: example.test` to port 8080. The supplied configuration uses the loopback interface, so it is not exposed on other network interfaces.
 
 Repeat `listen` to bind multiple addresses. Each HTTP or HTTPS upstream hostname resolves to one address when the configuration loads.
+
+## Documentation site
+
+The [Plainroute book](https://plainrouteproject.github.io/PlainRoute/) uses [mdBook 0.5.4](https://github.com/rust-lang/mdBook/releases/tag/v0.5.4). Edit chapters in [docs](docs/) and register new ones in [SUMMARY.md](docs/SUMMARY.md). Run these commands from the repository root with mdBook and Python 3.9 or later installed.
+
+```sh
+mdbook build
+python scripts/check-book.py
+mdbook serve --open
+```
+
+The generated site stays in `target/book`. The [Pages workflow](.github/workflows/pages.yml) checks documentation changes in pull requests and publishes from `main`.
 
 ## Roadmap
 

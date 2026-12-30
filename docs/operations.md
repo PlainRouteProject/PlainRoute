@@ -1,6 +1,6 @@
 # Operating Plainroute
 
-Use the [local example](../plainroute.production.conf) with two HTTP services on ports 3000 and 3001. Check the file with the same environment and permissions as the service. Start it, then use `curl -H "Host: api.test" http://127.0.0.1:8080/ready`.
+Use the [local example](https://github.com/PlainRouteProject/PlainRoute/blob/main/plainroute.production.conf) with two HTTP services on ports 3000 and 3001. Check the file with the same environment and permissions as the service. Start it, then use `curl -H "Host: api.test" http://127.0.0.1:8080/ready`.
 
 ## Logs
 

@@ -1,6 +1,6 @@
 # Multiple sites in one process
 
-Start with [plainroute.sites.conf](../plainroute.sites.conf). It uses a loopback listener and the bundled public directory. Only the API route needs a running backend.
+Start with [plainroute.sites.conf](https://github.com/PlainRouteProject/PlainRoute/blob/main/plainroute.sites.conf). It uses a loopback listener and the bundled public directory. Only the API route needs a running backend.
 
 ```sh
 plainroute check plainroute.sites.conf

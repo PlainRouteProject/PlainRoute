@@ -1,0 +1,20 @@
+[book]
+title = "Plainroute"
+description = "Run a Rust reverse proxy and static file server with Plainroute. Configure HTTPS, route traffic and operate your services."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+create-missing = false
+
+[output.html]
+site-url = "/PlainRoute/"
+git-repository-url = "https://github.com/PlainRouteProject/PlainRoute"
+edit-url-template = "https://github.com/PlainRouteProject/PlainRoute/edit/main/{path}"
+preferred-dark-theme = "navy"
+no-section-label = true
+additional-css = ["theme/plainroute.css"]
+
+[output.html.playground]
+runnable = false
