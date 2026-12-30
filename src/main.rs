@@ -3,6 +3,7 @@ mod acme;
 mod config;
 mod content;
 mod control;
+mod expand;
 mod headers;
 mod http3;
 mod listeners;
@@ -15,7 +16,6 @@ mod static_files;
 mod tls;
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -413,7 +413,7 @@ fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?
         .join(path.file_name().ok_or("expected a configuration file")?);
     if command == "check" {
-        let config = Config::load(&read_config(&path)?, &path, None)?;
+        let config = read_config(&path)?.load(&path, None)?;
         println!("configuration OK: {} route(s)", config.routes.len());
         return Ok(());
     }
@@ -424,7 +424,7 @@ fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("cannot start runtime: {e}"))?;
     let result = if command == "run" {
         let input = read_config(&path)?;
-        let config = Config::load(&input, &path, None)?;
+        let config = input.load(&path, None)?;
         runtime.block_on(runtime::serve(path, input, config))
     } else {
         runtime.block_on(control::send(&path, &command))
@@ -434,6 +434,6 @@ fn run() -> std::result::Result<(), String> {
     result
 }
 
-fn read_config(path: &Path) -> std::result::Result<String, String> {
-    fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+fn read_config(path: &Path) -> std::result::Result<expand::Expanded, String> {
+    expand::read(path).map_err(|error| error.to_string())
 }

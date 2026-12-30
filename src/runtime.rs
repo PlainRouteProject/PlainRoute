@@ -84,7 +84,11 @@ async fn bind_all(
     Ok(listeners)
 }
 
-pub async fn serve(path: PathBuf, input: String, config: Config) -> Result<(), String> {
+pub async fn serve(
+    path: PathBuf,
+    input: crate::expand::Expanded,
+    config: Config,
+) -> Result<(), String> {
     let mut changes = Changes {
         server: control::bind(&path)?,
         path,
@@ -276,9 +280,9 @@ enum Change {
 struct Changes {
     server: control::Server,
     path: PathBuf,
-    observed: String,
-    pending: Option<String>,
-    read_error: Option<std::io::ErrorKind>,
+    observed: crate::expand::Expanded,
+    pending: Option<crate::expand::Expanded>,
+    read_error: Option<String>,
 }
 
 impl Changes {
@@ -304,15 +308,15 @@ impl Changes {
                 }
                 _ = sleep(Duration::from_millis(250)), if current.auto_reload => None,
             };
-            let input = match tokio::fs::read_to_string(&self.path).await {
+            let input = match crate::expand::read_async(self.path.clone()).await {
                 Ok(input) => input,
                 Err(e) => {
                     self.pending = None;
-                    let message = format!("cannot read {}: {e}", self.path.display());
-                    if self.read_error != Some(e.kind()) || request.is_some() {
+                    let message = e.to_string();
+                    if self.read_error.as_ref() != Some(&message) || request.is_some() {
                         eprintln!("reload failed: {message}");
                     }
-                    self.read_error = Some(e.kind());
+                    self.read_error = Some(message.clone());
                     if let Some(req) = request {
                         req.respond(Err(message)).await;
                     }
@@ -361,14 +365,14 @@ impl Changes {
 }
 
 async fn prepare(
-    input: String,
+    input: crate::expand::Expanded,
     path: PathBuf,
     current: Arc<Config>,
     listeners: &[BoundListener],
 ) -> Result<(Arc<Config>, Vec<BoundListener>), String> {
     // DNS and certificate file reads can block. Keep serving the old snapshot.
     let parse = tokio::task::spawn_blocking(move || {
-        let config = Config::load(&input, &path, Some(&current))?;
+        let config = input.load(&path, Some(&current))?;
         config.open_logs()?;
         Ok::<_, String>(config)
     });
