@@ -9,6 +9,10 @@
 
 Plainroute is a Rust HTTP and HTTPS reverse proxy and static file server with a small, readable configuration format.
 
+**v0.3.0 source build** · [Example](plainroute.production.conf) · [Configuration reuse](docs/configuration.md) · [Nginx migration](docs/migration.md) · [Traffic limits](docs/policy.md) · [Logs, health probes and Grafana](docs/operations.md) · [Load and soak tests](https://github.com/PlainRouteProject/PlainRoute/blob/main/benchmarks/validation.md)
+
+Try the example with `cargo run --locked -- check plainroute.production.conf`. It uses two loopback backends and one shared settings block. The published v0.2.1 packages predate these directives.
+
 ```text
 listen 127.0.0.1:8080
 timeout connect 5s
@@ -62,7 +66,7 @@ Press Ctrl+C to stop. On [Docker Hub](https://hub.docker.com/r/miladsade96/plain
 - [HTTPS backends, weighted balancing, HTTP/2, WebSocket and gRPC](docs/upstreams.md)
 - [Docker and systemd installation](deploy/README.md)
 - [CI checks, downloads and versioned releases](docs/releases.md)
-- [Reproducible proxy benchmarks](benchmarks/README.md)
+- [Reproducible proxy benchmarks](https://github.com/PlainRouteProject/PlainRoute/blob/main/benchmarks/README.md)
 
 ## Static files
 

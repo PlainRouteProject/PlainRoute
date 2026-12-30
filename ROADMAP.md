@@ -60,3 +60,20 @@ These are local Linux release builds on an i5-12450HX. The driver, proxy and sin
 | 27 | Service logs and migration verification | Per-site access and error logs and isolated compatibility checks against a multi-service Nginx configuration |
 
 See the [multi-site guide](docs/sites.md) for configuration and rollout checks.
+
+## v0.3.0 — Production readiness and throughput
+
+| Phase | Deliverable | Acceptance check |
+| --- | --- | --- |
+| 28 | Trusted proxies, real client IP, memory and concurrency admission, header bounds and idle timeouts | Ignore untrusted forwarding, enforce per-site limits and exercise reload under load |
+| 29 | Request processing and upstream connection reuse | Compare v0.2.1 and v0.3.0 with the same uncached 1 KiB proxy workload, track p99, CPU, RSS, errors and new connections. Target a median of 100,000 successful requests/s |
+| 30 | Structured and configurable logging, request IDs and file rotation | Correlate requests across both hops and logs, check escaping and retention |
+| 31 | Site metrics, Grafana dashboard and health endpoint | Scrape bounded site labels, check reload continuity and endpoint behavior |
+| 32 | Upstream resilience | Exercise safe retries, passive failures, circuit recovery and DNS refresh |
+| 33 | Configuration reuse | Test includes, environment values, shared snippets and transactional reload |
+| 34 | Nginx migration assistant | Convert a documented subset, report unsupported input and validate before rollout |
+| 35 | Deployment validation | Record load, run a 24-hour soak with periodic reloads, verify an isolated multi-service pilot and rehearse rollback before any live cutover |
+
+See the [example configuration](plainroute.production.conf), [operator guide](docs/operations.md), [configuration reuse](docs/configuration.md), [migration assistant](docs/migration.md) and [validation report](benchmarks/validation.md).
+
+The local implementation covers phases 28–35. With 256 clients, one 30-second trial reached 100,777 RPS and the six-trial median was 94,366 RPS. The median throughput goal, 24-hour soak sign-off and live rollout remain open. The isolated pilot and rollback rehearsal have run.

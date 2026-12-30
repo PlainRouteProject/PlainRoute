@@ -34,4 +34,4 @@ The paths are optional and distinct. Restrict access to your monitoring network.
 
 ## Worker tuning
 
-`upstream_idle 128` sets the idle upstream connection pool size per Pingora proxy instance, with separate instances for HTTP and cleartext HTTP/2 on each worker. The allowed range is 1 through 65536. This is a retention setting, separate from concurrent request limits. Changing it or `workers` requires a restart. Start with defaults and compare CPU, backend connections and tail latency under your traffic mix. See the [validation procedure](../benchmarks/validation.md).
+`upstream_idle 128` sets the idle upstream connection pool size per Pingora proxy instance, with separate instances for HTTP and cleartext HTTP/2 on each worker. The allowed range is 1 through 65536. This is a retention setting, separate from concurrent request limits. Changing it or `workers` requires a restart. Start with defaults and compare CPU, backend connections and tail latency under your traffic mix. See the [validation procedure](https://github.com/PlainRouteProject/PlainRoute/blob/main/benchmarks/validation.md).
