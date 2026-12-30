@@ -88,7 +88,7 @@ impl SiteConnections {
 }
 
 #[cfg(target_os = "linux")]
-fn resident_bytes() -> Option<usize> {
+pub(crate) fn resident_bytes() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let rss = status
         .lines()
@@ -102,7 +102,7 @@ fn resident_bytes() -> Option<usize> {
 }
 
 #[cfg(windows)]
-fn resident_bytes() -> Option<usize> {
+pub(crate) fn resident_bytes() -> Option<usize> {
     use windows_sys::Win32::System::{
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::GetCurrentProcess,
@@ -119,7 +119,7 @@ fn resident_bytes() -> Option<usize> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn resident_bytes() -> Option<usize> {
+pub(crate) fn resident_bytes() -> Option<usize> {
     None
 }
 

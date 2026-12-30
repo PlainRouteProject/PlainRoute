@@ -17,6 +17,8 @@ use upstreams::{parse_pool, parse_upstream};
 pub struct Config {
     pub listeners: crate::listeners::Listeners,
     pub http3: bool,
+    pub admin: Option<crate::admin::Settings>,
+    pub generation: u64,
     pub streams: crate::stream::Streams,
     pub policy: crate::policy::Policy,
     pub rules: Vec<crate::rules::Rule>,
@@ -66,6 +68,7 @@ impl Config {
         let mut certificates = Vec::new();
         let mut contact = None;
         let mut http3 = None;
+        let mut admin = None;
         let mut streams = crate::stream::Streams::default();
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
@@ -95,6 +98,17 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["admin", addr, "token_file", file] if admin.is_none() => {
+                    admin = Some(
+                        crate::admin::Settings::load(addr, &dir.join(file))
+                            .map_err(|e| format!("line {line_number}: {e}"))?,
+                    );
+                }
+                ["admin", ..] => {
+                    return Err(format!(
+                        "line {line_number}: expected one admin <loopback:port> token_file <file>"
+                    ));
+                }
                 ["tcp" | "udp", addr, "{"] => {
                     streams.parse(parts[0], addr, line_number, &mut lines)?
                 }
@@ -302,6 +316,26 @@ impl Config {
             return Err("http3 on requires an HTTPS listener".into());
         }
         streams.validate(&listeners.addresses, http3)?;
+        if let Some(settings) = &admin {
+            streams
+                .validate(&[(settings.addr, false)], false)
+                .map_err(|_| "admin conflicts with a TCP listener")?;
+        }
+        if previous
+            .is_some_and(|c| c.admin.as_ref().map(|a| a.addr) != admin.as_ref().map(|a| a.addr))
+        {
+            return Err("changing the admin listener requires a restart".into());
+        }
+        if let Some(settings) = &admin
+            && settings.addr.port() != 0
+            && listeners.addresses.iter().any(|(a, _)| {
+                a.port() == settings.addr.port()
+                    && (a.ip() == settings.addr.ip()
+                        || (a.ip().is_unspecified() && a.is_ipv4() == settings.addr.is_ipv4()))
+            })
+        {
+            return Err("admin requires a dedicated listener".into());
+        }
         let idle_pool = idle_pool.unwrap_or(128);
         if previous.is_some_and(|c| c.idle_pool != idle_pool) {
             return Err("changing upstream_idle requires a restart".into());
@@ -395,6 +429,8 @@ impl Config {
         Ok(Self {
             by_host,
             streams,
+            admin,
+            generation: previous.map_or(1, |old| old.generation + 1),
             listeners,
             sites,
             workers,

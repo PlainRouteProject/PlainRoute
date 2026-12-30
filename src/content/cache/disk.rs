@@ -167,7 +167,6 @@ impl Disk {
         false
     }
 
-    #[cfg(test)]
     pub(super) fn clear(&self) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         if self

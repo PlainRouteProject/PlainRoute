@@ -308,7 +308,6 @@ impl Cache {
     }
 
     // Only the management path waits synchronously for a durable purge.
-    #[cfg(test)]
     pub(super) fn clear(&self) -> Result<(), String> {
         self.remove(None, None);
         if let Some(disk) = &self.disk {

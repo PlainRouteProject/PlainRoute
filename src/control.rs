@@ -51,7 +51,7 @@ impl Request {
     }
 }
 
-pub async fn send(path: &Path, command: &str) -> Result<(), String> {
+pub async fn request(path: &Path, command: &str) -> Result<(), String> {
     let result = timeout(Duration::from_secs(30), async {
         let mut stream = platform::connect(&instance(path)).await?;
         stream
@@ -72,6 +72,10 @@ pub async fn send(path: &Path, command: &str) -> Result<(), String> {
     if !result.is_empty() {
         return Err(result);
     }
+    Ok(())
+}
+pub async fn send(path: &Path, command: &str) -> Result<(), String> {
+    request(path, command).await?;
     println!(
         "{}",
         if command == "stop" {

@@ -61,6 +61,13 @@ impl Content {
         Ok(())
     }
 
+    pub fn purge(&self) -> Result<(), String> {
+        if let Some(cache) = &self.cache {
+            cache.clear()?;
+        }
+        Ok(())
+    }
+
     pub fn configure(&mut self, parts: &[&str]) -> Result<(), String> {
         match parts {
             ["compress", ..] if !self.choices.is_empty() => {

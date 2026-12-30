@@ -26,6 +26,19 @@ impl Default for Metrics {
 }
 
 impl Metrics {
+    pub fn totals(&self) -> (u64, u64) {
+        let mut requests = 0;
+        let mut errors = 0;
+        for (code, v) in self.statuses.iter().enumerate() {
+            let n = v.load(Relaxed);
+            requests += n;
+            if code == 0 || code >= 500 {
+                errors += n;
+            }
+        }
+        (requests, errors)
+    }
+
     pub fn record(&self, status: u16, elapsed: Duration) {
         if let Some(counter) = self.statuses.get(usize::from(status)) {
             counter.fetch_add(1, Relaxed);

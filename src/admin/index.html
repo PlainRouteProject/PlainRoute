@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Plainroute · Admin console</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script defer src="/panel.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap row">
+      <div class="brand">
+        <svg viewBox="-24 -64 448 448" width="38" height="38" aria-hidden="true">
+          <path fill="currentColor" fill-rule="evenodd" d="M0 320V200a200 200 0 0 1 400 0V320L304 258V200a104 104 0 0 0-208 0V258Z M45 320L154 240L106 320Z M355 320L246 240L294 320Z"/>
+        </svg>
+        Plainroute <span id="version"></span>
+      </div>
+      <button id="logout" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="login" aria-labelledby="access">
+      <form id="signin" autocomplete="off">
+        <p class="eyebrow">Admin console</p>
+        <h1 id="access">Connect to Plainroute</h1>
+        <p>Use the admin token for this server. Signing out or closing the page clears it from memory.</p>
+        <label for="token">Bearer token</label>
+        <input type="password" id="token" autocomplete="off" spellcheck="false" required aria-describedby="login-error">
+        <p id="login-error" role="alert"></p>
+        <button class="primary" type="submit" id="connect" disabled>Sign in <span aria-hidden="true">→</span></button>
+        <noscript>Enable JavaScript to use this console.</noscript>
+      </form>
+    </section>
+
+    <section id="dashboard" aria-labelledby="overview" hidden>
+      <div class="row heading">
+        <div>
+          <p class="eyebrow" id="state">Connected</p>
+          <h1 id="overview" tabindex="-1">Server overview</h1>
+        </div>
+        <div class="controls">
+          <label><input id="auto" type="checkbox" checked> Auto refresh · 5s</label>
+          <button id="refresh">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>
+            </svg>
+            Refresh
+          </button>
+        </div>
+      </div>
+      <p id="notice" role="status"></p>
+      <p id="fault" role="alert"></p>
+
+      <dl class="stats">
+        <div><dt>Requests</dt><dd id="requests"></dd></div>
+        <div><dt>Failed requests</dt><dd id="errors"></dd></div>
+        <div><dt>Connections</dt><dd id="connections"></dd></div>
+        <div><dt>Memory · RSS</dt><dd id="rss"></dd></div>
+      </dl>
+
+      <div class="grid">
+        <section class="panel">
+          <div class="row">
+            <h2>Requests per second</h2>
+            <strong id="rate"></strong>
+          </div>
+          <div class="plot">
+            <p id="waiting">Waiting for the next sample…</p>
+            <svg id="chart" viewBox="0 0 600 120" preserveAspectRatio="none" aria-hidden="true" hidden>
+              <path id="area"/>
+              <path id="line" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+          <div class="row small"><span id="duration"></span><span id="peak"></span></div>
+        </section>
+
+        <section class="panel">
+          <h2>Instance</h2>
+          <dl class="details">
+            <div><dt>Uptime</dt><dd id="uptime"></dd></div>
+            <div><dt>Config generation</dt><dd id="generation"></dd></div>
+            <div><dt>Sites</dt><dd id="sites"></dd></div>
+            <div><dt>Routes</dt><dd id="routes"></dd></div>
+          </dl>
+        </section>
+
+        <section class="panel">
+          <h2>Upstream pools</h2>
+          <ul id="pools" aria-label="Healthy servers per pool"></ul>
+          <p id="no-pools">No upstream pools configured.</p>
+        </section>
+        <section class="panel">
+          <h2>Listeners</h2>
+          <ul id="listeners"></ul>
+          <p id="no-listeners">No listeners configured.</p>
+        </section>
+      </div>
+      <section class="panel row">
+        <h2>Server actions</h2>
+        <div class="controls">
+          <button id="reload">Reload configuration</button>
+          <button id="purge">Clear cache</button>
+        </div>
+      </section>
+      <p class="small">Failed requests include HTTP 5xx responses and requests that failed without a response. Rates use consecutive samples from this tab.</p>
+    </section>
+  </main>
+
+  <dialog id="confirm" aria-labelledby="question" aria-describedby="consequence">
+    <h2 id="question"></h2>
+    <p id="consequence"></p>
+    <div class="controls">
+      <button autofocus id="cancel">Cancel</button>
+      <button class="primary" id="apply">Confirm</button>
+    </div>
+  </dialog>
+</body>
+</html>

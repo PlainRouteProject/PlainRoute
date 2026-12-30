@@ -84,11 +84,29 @@ async fn bind_all(
     Ok(listeners)
 }
 
+fn bind_admin(config: &Config) -> Result<Option<Arc<TcpListener>>, String> {
+    config
+        .admin
+        .as_ref()
+        .map(|s| {
+            bind_tcp(s.addr)
+                .map(Arc::new)
+                .map_err(|e| format!("cannot bind admin {}: {e}", s.addr))
+        })
+        .transpose()
+}
+
 pub async fn serve(
     path: PathBuf,
     input: crate::expand::Expanded,
     config: Config,
 ) -> Result<(), String> {
+    let admin_listener = bind_admin(&config)?;
+    let admin_addr = admin_listener
+        .as_ref()
+        .map(|l| l.local_addr())
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut changes = Changes {
         server: control::bind(&path)?,
         path,
@@ -120,7 +138,6 @@ pub async fn serve(
             Arc::clone(&active),
             shutdown_rx.clone(),
         )?;
-        renewals.update(&config.listeners.automatic);
     }
     streams.apply(prepared);
     let mut clients = JoinSet::new();
@@ -132,7 +149,26 @@ pub async fn serve(
         .iter()
         .map(|l| format!("plainroute listening on {}\n", l.addr))
         .collect::<String>();
-    print!("{startup}{}", streams.startup());
+    renewals.update(&active.load().listeners.automatic);
+    let admin_task = admin_listener
+        .as_ref()
+        .zip(admin_addr)
+        .map(|(listener, addr)| {
+            crate::admin::start(
+                Arc::clone(listener),
+                addr,
+                changes.path.clone(),
+                Arc::clone(&active),
+            )
+        });
+    let admin_startup = admin_addr
+        .map(|addr| format!("plainroute admin listening on {addr}\n"))
+        .unwrap_or_default();
+    // A disconnected log reader cannot undo a successful socket handoff.
+    let _ = std::io::Write::write_all(
+        &mut std::io::stdout().lock(),
+        format!("{startup}{}{admin_startup}", streams.startup()).as_bytes(),
+    );
 
     let stop = loop {
         let current = active.load_full();
@@ -190,6 +226,11 @@ pub async fn serve(
         }
     };
 
+    if let Some(task) = admin_task {
+        task.abort();
+        let _ = task.await;
+    }
+    drop(admin_listener);
     drop(listeners);
     drop(checks);
     drop(changes);

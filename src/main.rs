@@ -1,5 +1,6 @@
 mod access_log;
 mod acme;
+mod admin;
 mod admission;
 mod auth;
 mod config;
@@ -407,7 +408,7 @@ impl ProxyHttp for Plainroute {
             upstream.finish(status, error);
         }
         let elapsed = ctx.started.elapsed();
-        if ctx.config.metrics_path.is_some() {
+        if ctx.config.metrics_path.is_some() || ctx.config.admin.is_some() {
             ctx.config.metrics.record(status, elapsed);
             if let Some(m) = ctx.site.as_ref().and_then(|s| s.metrics.as_ref()) {
                 m.record(status, elapsed);
