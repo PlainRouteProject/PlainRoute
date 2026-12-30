@@ -97,6 +97,8 @@ pub async fn serve(
         read_error: None,
     };
     let mut listeners = bind_all(&config, &[]).await?;
+    let mut streams = crate::stream::Server::default();
+    let prepared = streams.prepare(&config.streams)?;
     config.open_logs()?;
     let mut checks = HealthChecks::new();
     checks.update(&config.pools);
@@ -120,6 +122,7 @@ pub async fn serve(
         )?;
         renewals.update(&config.listeners.automatic);
     }
+    streams.apply(prepared);
     let mut clients = JoinSet::new();
     let signal = termination_signal();
     tokio::pin!(signal);
@@ -129,7 +132,7 @@ pub async fn serve(
         .iter()
         .map(|l| format!("plainroute listening on {}\n", l.addr))
         .collect::<String>();
-    print!("{startup}");
+    print!("{startup}{}", streams.startup());
 
     let stop = loop {
         let current = active.load_full();
@@ -148,6 +151,16 @@ pub async fn serve(
                 replacement,
                 request,
             } => {
+                let prepared = match streams.prepare(&config.streams) {
+                    Ok(p) => p,
+                    Err(error) => {
+                        eprintln!("reload failed: {error}");
+                        if let Some(req) = request {
+                            tokio::spawn(req.respond(Err(error)));
+                        }
+                        continue;
+                    }
+                };
                 if let Err(error) = quic.update(
                     &config,
                     config.listeners.bound(),
@@ -162,6 +175,7 @@ pub async fn serve(
                 }
                 // Every bind and certificate check succeeded. No TCP accepts
                 // occur between swapping sockets and publishing the routes.
+                streams.apply(prepared);
                 listeners = replacement;
                 renewals.update(&config.listeners.automatic);
                 checks.update(&config.pools);
@@ -189,7 +203,12 @@ pub async fn serve(
             request.respond(Ok(())).await;
         }
     };
-    tokio::join!(acknowledge, drain(clients, limit), quic.shutdown());
+    tokio::join!(
+        acknowledge,
+        drain(clients, limit),
+        quic.shutdown(),
+        streams.shutdown(limit)
+    );
     Ok(())
 }
 

@@ -234,8 +234,13 @@ impl Builder {
         Ok(())
     }
 
-    pub fn build(self, dir: &Path, previous: Option<&Listeners>) -> Result<Listeners, String> {
-        if self.binds.is_empty() {
+    pub fn build(
+        self,
+        dir: &Path,
+        previous: Option<&Listeners>,
+        streams_only: bool,
+    ) -> Result<Listeners, String> {
+        if self.binds.is_empty() && !streams_only {
             return Err("missing listen directive".into());
         }
         let has_cert = self.has_cert();

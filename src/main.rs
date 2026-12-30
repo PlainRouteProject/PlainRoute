@@ -16,6 +16,7 @@ mod resilience;
 mod rules;
 mod runtime;
 mod static_files;
+mod stream;
 mod tls;
 
 use std::env;

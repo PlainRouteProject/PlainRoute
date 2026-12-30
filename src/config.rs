@@ -16,6 +16,7 @@ use upstreams::{parse_pool, parse_upstream};
 pub struct Config {
     pub listeners: crate::listeners::Listeners,
     pub http3: bool,
+    pub streams: crate::stream::Streams,
     pub policy: crate::policy::Policy,
     pub rules: Vec<crate::rules::Rule>,
     pub metrics: Arc<crate::metrics::Metrics>,
@@ -63,6 +64,7 @@ impl Config {
         let mut certificates = Vec::new();
         let mut contact = None;
         let mut http3 = None;
+        let mut streams = crate::stream::Streams::default();
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
         let mut logging = crate::access_log::Settings::default();
@@ -91,6 +93,9 @@ impl Config {
         while let Some((line_number, line)) = lines.next() {
             let parts: Vec<_> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["tcp" | "udp", addr, "{"] => {
+                    streams.parse(parts[0], addr, line_number, &mut lines)?
+                }
                 ["acme_email", email] if contact.is_none() => {
                     crate::listeners::validate_email(email, line_number)?;
                     contact = Some(*email);
@@ -281,11 +286,16 @@ impl Config {
         if !sites.is_empty() {
             listeners.site_defaults();
         }
-        let listeners = listeners.build(dir, previous.map(|c| &c.listeners))?;
+        let listeners = listeners.build(
+            dir,
+            previous.map(|c| &c.listeners),
+            pending.is_empty() && !streams.is_empty(),
+        )?;
         let http3 = http3.unwrap_or(false);
         if http3 && listeners.tls.is_none() {
             return Err("http3 on requires an HTTPS listener".into());
         }
+        streams.validate(&listeners.addresses, http3)?;
         let idle_pool = idle_pool.unwrap_or(128);
         if previous.is_some_and(|c| c.idle_pool != idle_pool) {
             return Err("changing upstream_idle requires a restart".into());
@@ -329,7 +339,7 @@ impl Config {
         if previous.is_some_and(|old| old.workers != workers) {
             return Err("changing workers requires a restart".to_owned());
         }
-        if pending.is_empty() {
+        if pending.is_empty() && (streams.is_empty() || !listeners.addresses.is_empty()) {
             return Err("at least one route is required".to_owned());
         }
         let mut routes = Vec::with_capacity(pending.len());
@@ -353,6 +363,7 @@ impl Config {
         }
         Ok(Self {
             by_host,
+            streams,
             listeners,
             sites,
             workers,
