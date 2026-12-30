@@ -29,6 +29,21 @@ The timeout directives are optional and accept positive values in milliseconds (
 
 Plainroute removes incoming `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers. It then sets `X-Forwarded-For` to the direct client IP by default (or the address resolved through [trusted proxies](docs/policy.md#trusted-proxies)), `X-Forwarded-Host` to the original `Host`, and `X-Forwarded-Proto` to `http` or `https` based on the client connection. A [site block](docs/sites.md#limits-headers-and-logs) also sets `X-Real-IP` and `X-Forwarded-Port` and can use `preserve_host` to pass the public hostname to the backend.
 
+## v0.4.0 development build
+
+The new features below require a build from this source tree. Links to v0.3.0 refer to the last published release.
+
+- Start with the [advanced example](plainroute.advanced.conf). Use [conditional routes](docs/advanced.md), [Basic, JWT or forward authentication](docs/auth.md) and [disk caching](docs/content.md) for individual applications.
+- Route [TCP and UDP](docs/streams.md) traffic or use [DNS and Docker discovery](docs/upstreams.md) to track HTTP backends.
+- Enable the [local dashboard and admin API](docs/admin.md) to inspect pool health, reload and purge the cache. Read the [Linux handoff procedure](docs/upgrade.md) before upgrading a running binary.
+- Review [load results](benchmarks/v040.md) and [soak verification](docs/soak.md) before a rollout.
+
+```sh
+cargo build --release --locked
+target/release/plainroute check plainroute.advanced.conf
+target/release/plainroute run plainroute.advanced.conf
+```
+
 ## Multiple sites
 
 [Download v0.3.0 for Linux or Windows](https://github.com/PlainRouteProject/PlainRoute/releases/tag/v0.3.0) and [verify the package](docs/releases.md#installing-a-release). Both archives include the [multi-site example](plainroute.sites.conf).

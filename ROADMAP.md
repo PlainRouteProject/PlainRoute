@@ -77,3 +77,31 @@ See the [multi-site guide](docs/sites.md) for configuration and rollout checks.
 See the [example configuration](plainroute.production.conf), [operator guide](docs/operations.md), [configuration reuse](docs/configuration.md), [migration assistant](docs/migration.md) and [validation report](benchmarks/validation.md).
 
 The local implementation covers phases 28–35. With 256 clients, one 30-second trial reached 100,777 RPS and the six-trial median was 94,366 RPS. The median throughput goal, 24-hour soak sign-off and live rollout remain open. The isolated pilot and rollback rehearsal have run.
+
+## Phase 36 — Documentation (completed)
+
+[The mdBook site](https://plainrouteproject.github.io/PlainRoute/) publishes from main via GitHub Pages. Pull requests build the book and check rendered references. The repository and Docker Hub both link to it.
+
+## v0.4.0 — Production readiness and advanced proxying
+
+| Phase | Deliverable | Acceptance check |
+| --- | --- | --- |
+| 37 | Throughput | Compare uncached 1 KiB proxy responses with v0.3.0. Report each 30-second run at 256 clients, errors, backend counts and p99. Target 100,000 successful RPS in every run and every five-second window. |
+| 38 | Stability | Track RSS, descriptors and reloads under load. Preserve failure evidence, test interrupted runs and complete a 24-hour soak before production sign-off. |
+| 39 | Conditional routing | Match paths by prefix and regex with method, header and query conditions. Check priority, fallbacks and validation. |
+| 40 | Advanced caching | Bound persistent disk usage, serve eligible stale entries on failure and purge via an authenticated control plane. |
+| 41 | Authentication | Exercise Basic, JWT and forward auth. Reject invalid credentials and unavailable verification. |
+| 42 | TCP and UDP proxy | Verify bidirectional traffic, isolation, limits and reload on loopback. |
+| 43 | Service discovery | Track DNS and Docker service membership, including refresh and resolution failures. |
+| 44 | Admin API | Require a credential on a dedicated loopback listener for status, reload and cache purge. |
+| 45 | Dashboard | Show live service and upstream state and control actions from the admin listener. |
+| 46 | Binary upgrades | On Linux transfer listening sockets between compatible binaries, keep the old process serving on failed startup, and drain existing traffic after handoff. |
+
+### v0.4.0 implementation and verification
+
+- **37 — Implemented, sustained target open.** All three 30-second trials cleared 100,000 RPS. The median was 109,428. One five-second window fell short. A 60-second run averaged 106,874 RPS with two windows below target.
+- **38 — Implemented, long-run validation open.** A 90-second soak passed and the verifier rejected a deliberate interruption. The 24-hour soak is required before production approval.
+- **39–45 — Implemented and tested.** See the [example](plainroute.advanced.conf), [conditional routes](docs/advanced.md), [cache](docs/content.md), [authentication](docs/auth.md), [stream listeners](docs/streams.md), [service discovery](docs/upstreams.md) and [admin console](docs/admin.md).
+- **46 — Implemented and tested for Linux HTTP and HTTPS.** A compatible process inherits HTTP, HTTPS and optional admin listeners and drains existing HTTP traffic. HTTP/3 and raw TCP or UDP deployments need a rolling deployment. See [upgrade limits](docs/upgrade.md).
+
+See the [validation report and raw data](benchmarks/v040.md) for conditions, checks and repeat commands.

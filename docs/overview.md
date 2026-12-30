@@ -10,6 +10,8 @@ Route HTTP and HTTPS traffic, balance requests across backends and serve static 
 </div>
 </div>
 
+The sections on [conditional routing](advanced.md), [authentication](auth.md), [TCP and UDP](streams.md), [discovery](upstreams.md), [disk caching](content.md), [administration](admin.md) and [live upgrades](upgrade.md) describe the v0.4.0 source. Build from source to use those features with this guide.
+
 ## One host, two routes
 
 A single configuration can serve your website and send API requests to a separate process. Save this as `plainroute.conf` next to your `public` directory.
