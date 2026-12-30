@@ -63,11 +63,14 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --locked --all-targets --no-fail-fast
+      - name: Verify benchmark gates
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest discover -s benchmarks -p 'test_*.py'
       - name: Build optimized executable
         run: cargo build --locked --release
       - name: Validate example configurations
         run: |
-          for f in plainroute.conf plainroute.pool.conf plainroute.static.conf plainroute.sites.conf plainroute.production.conf; do
+          for f in plainroute.conf plainroute.pool.conf plainroute.static.conf plainroute.sites.conf plainroute.production.conf plainroute.advanced.conf; do
             target/release/plainroute check "$f"
           done
       - name: Verify systemd startup, reload and shutdown
@@ -88,20 +91,22 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          tar -czf dist/plainroute-linux-x86_64.tar.gz README.md docs deploy public plainroute.conf plainroute.pool.conf plainroute.static.conf plainroute.sites.conf plainroute.production.conf -C target/release plainroute
+          tar -czf dist/plainroute-linux-x86_64.tar.gz README.md docs deploy public plainroute.conf plainroute.pool.conf plainroute.static.conf plainroute.sites.conf plainroute.production.conf plainroute.advanced.conf -C target/release plainroute
           tar -tzf dist/plainroute-linux-x86_64.tar.gz
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
-          Compress-Archive -Path target/release/plainroute.exe, README.md, docs, public, plainroute.conf, plainroute.pool.conf, plainroute.static.conf, plainroute.sites.conf, plainroute.production.conf -DestinationPath dist/plainroute-windows-x86_64.zip
+          Compress-Archive -Path target/release/plainroute.exe, README.md, docs, public, plainroute.conf, plainroute.pool.conf, plainroute.static.conf, plainroute.sites.conf, plainroute.production.conf, plainroute.advanced.conf -DestinationPath dist/plainroute-windows-x86_64.zip
           Expand-Archive -Path dist/plainroute-windows-x86_64.zip -DestinationPath target/unpacked
           & ./target/unpacked/plainroute.exe check ./target/unpacked/plainroute.static.conf
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & ./target/unpacked/plainroute.exe check ./target/unpacked/plainroute.sites.conf
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & ./target/unpacked/plainroute.exe check ./target/unpacked/plainroute.production.conf
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./target/unpacked/plainroute.exe check ./target/unpacked/plainroute.advanced.conf
       - name: Store binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
