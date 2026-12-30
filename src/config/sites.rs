@@ -13,6 +13,7 @@ use std::time::Duration;
 #[derive(Debug, Default)]
 pub struct Site {
     pub name: String,
+    pub metrics: Option<std::sync::Arc<crate::metrics::Metrics>>,
     pub policy: crate::policy::Policy,
     pub connect: Option<Duration>,
     pub read: Option<Duration>,

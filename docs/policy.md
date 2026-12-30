@@ -81,13 +81,17 @@ Redirect codes are 301, 302, 303, 307 and 308. Path redirects default to 308. In
 
 ## Prometheus
 
-`metrics /metrics` reserves this exact path for GET and HEAD on every host and listener. Keep it on a trusted network. There is no separate authentication or listener for metrics. The exporter returns plain text with no client IPs, URLs or domain names as metric labels.
+`metrics /metrics` reserves this exact path for GET and HEAD on every host and listener. Keep it on a trusted network. There is no separate authentication or listener for metrics. The exporter uses configured pool and primary site names. It never uses client addresses, arbitrary Host values or URLs as labels.
 
 | Metric | Meaning |
 | --- | --- |
 | `plainroute_requests_total{status}` | Completed requests by status, including scrapes. Status 0 means no response header was sent. |
 | `plainroute_request_duration_seconds` | Histogram with cumulative buckets, count and sum |
+| `plainroute_site_requests_total{site,status}` | Responses per configured site, grouped across aliases |
+| `plainroute_site_request_duration_seconds` | Per-site latency histogram |
 | `plainroute_connections` | Currently admitted TCP and QUIC connections |
 | `plainroute_upstreams{pool,state}` | Healthy or unhealthy servers by named pool |
 
 Counters survive reload, update while metrics are enabled, and reset on process restart.
+
+See [monitoring and health probes](operations.md#probes-and-prometheus) for readiness semantics and the Grafana dashboard.

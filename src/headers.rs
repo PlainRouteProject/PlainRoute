@@ -176,6 +176,7 @@ pub fn authority(req: &RequestHeader) -> &str {
 pub struct Builder;
 #[derive(Default)]
 struct ResponseEdits {
+    request_id: Option<http::HeaderValue>,
     edits: Option<Arc<Vec<Edit>>>,
     policy: ContentPolicy,
 }
@@ -234,6 +235,9 @@ impl ResponseEdits {
                 }
             }
         }
+        if let Some(id) = &self.request_id {
+            resp.insert_header("X-Request-ID", id.clone())?;
+        }
         Ok(())
     }
 }
@@ -248,6 +252,26 @@ pub async fn error(session: &mut Session, status: u16) -> pingora::Result<()> {
     session
         .write_error_response(response, bytes::Bytes::new())
         .await
+}
+
+// Install this on the downstream response only. Cached entries must never carry
+// another request's identifier, including responses produced locally.
+pub fn identify(session: &mut Session) -> pingora::Result<http::HeaderValue> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| {
+        pingora::Error::explain(
+            pingora::ErrorType::InternalError,
+            "cannot generate request ID",
+        )
+    })?;
+    let id = http::HeaderValue::try_from(format!("{:032x}", u128::from_be_bytes(bytes)))
+        .expect("hexadecimal header");
+    session
+        .downstream_modules_ctx
+        .get_mut::<ResponseEdits>()
+        .expect("response module registered")
+        .request_id = Some(id.clone());
+    Ok(id)
 }
 
 /// Reuse the formatted value across requests from a persistent connection.

@@ -45,6 +45,7 @@ struct RequestContext {
     used: usize,
     started: Instant,
     admission: admission::Request,
+    id: Option<http::HeaderValue>,
 }
 
 impl RequestContext {
@@ -81,6 +82,7 @@ impl ProxyHttp for Plainroute {
             used: 0,
             started: Instant::now(),
             admission: Default::default(),
+            id: None,
         }
     }
 
@@ -112,6 +114,9 @@ impl ProxyHttp for Plainroute {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        if ctx.config.logging.request_id() {
+            ctx.id = Some(headers::identify(session)?);
+        }
         // A keep-alive connection may predate a listener configuration change.
         ctx.https = session
             .as_downstream()
@@ -190,6 +195,19 @@ impl ProxyHttp for Plainroute {
             crate::headers::error(session, status).await?;
             return Ok(true);
         }
+        let path = session.req_header().uri.path();
+        if ctx.config.health_path.as_deref() == Some(path)
+            || ctx.config.ready_path.as_deref() == Some(path)
+        {
+            let ok = ctx.config.health_path.as_deref() == Some(path)
+                || ctx
+                    .config
+                    .pools
+                    .values()
+                    .all(|pool| pool.healthy_servers() > 0);
+            metrics::probe(session, ok).await?;
+            return Ok(true);
+        }
         if !ctx.https
             && let Some((code, port)) = ctx.site.as_ref().and_then(|site| site.redirect)
         {
@@ -201,7 +219,12 @@ impl ProxyHttp for Plainroute {
         if !rules.is_empty() && rules::apply(rules, session, ctx.https).await? {
             return Ok(true);
         }
-        if ctx.config.metrics_path.as_deref() == Some(session.req_header().uri.path()) {
+        if ctx
+            .config
+            .metrics_path
+            .as_ref()
+            .is_some_and(|p| p == session.req_header().uri.path())
+        {
             ctx.config.metrics.serve(&ctx.config, session).await?;
             return Ok(true);
         }
@@ -275,6 +298,9 @@ impl ProxyHttp for Plainroute {
         if let Some(site) = &ctx.site {
             site.headers.upstream(upstream_request, session)?;
         }
+        if let Some(id) = &ctx.id {
+            upstream_request.insert_header("X-Request-ID", id.clone())?;
+        }
         Ok(())
     }
 
@@ -331,32 +357,40 @@ impl ProxyHttp for Plainroute {
         if let Some(upstream) = &mut ctx.upstream {
             upstream.finish(status, error);
         }
+        let elapsed = ctx.started.elapsed();
         if ctx.config.metrics_path.is_some() {
-            ctx.config.metrics.record(status, ctx.started.elapsed());
+            ctx.config.metrics.record(status, elapsed);
+            if let Some(m) = ctx.site.as_ref().and_then(|s| s.metrics.as_ref()) {
+                m.record(status, elapsed);
+            }
         }
         let failed = error.is_some() || status >= 400 || status == 0;
         let error = error.map(|value| value.etype().as_str()).unwrap_or("-");
-        let (logs, line) = {
-            let client = ctx.admission.client;
-            let fields = format_args!(
-                "access method={} host={host:?} path={path:?} status={status} upstream={} duration_ms={} error={error} client={client:?}",
-                session.req_header().method,
-                access_log::Peer(ctx.upstream.as_ref().map(|server| server.addr)),
-                ctx.started.elapsed().as_millis()
-            );
-            let Some(site) = ctx.site.as_ref().filter(|s| s.logs.has_files()) else {
-                access_log::record(fields);
-                return;
-            };
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            (
-                &site.logs,
-                format!("{fields} timestamp_ms={}", time.as_millis()),
+        ctx.config
+            .logging
+            .emit(
+                ctx.site.as_ref().map(|s| &s.logs),
+                access_log::Event {
+                    method: session.req_header().method.as_str(),
+                    host,
+                    path,
+                    status,
+                    elapsed,
+                    error,
+                    site: ctx.site.as_ref().map_or("-", |s| s.name.as_str()),
+                    upstream: ctx.upstream.as_ref().map(|s| s.addr),
+                    client: ctx.admission.client.or_else(|| {
+                        session
+                            .client_addr()
+                            .and_then(|a| a.as_inet())
+                            .map(|a| a.ip().to_canonical())
+                    }),
+                    id: ctx.id.as_ref().and_then(|v| v.to_str().ok()),
+                    real: ctx.config.policy.real_ip_enabled(),
+                },
+                failed,
             )
-        };
-        logs.emit(line, failed).await;
+            .await;
     }
 
     fn fail_to_connect(

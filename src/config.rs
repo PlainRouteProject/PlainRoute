@@ -19,7 +19,10 @@ pub struct Config {
     pub policy: crate::policy::Policy,
     pub rules: Vec<crate::rules::Rule>,
     pub metrics: Arc<crate::metrics::Metrics>,
+    pub logging: crate::access_log::Settings,
     pub idle_pool: usize,
+    pub health_path: Option<String>,
+    pub ready_path: Option<String>,
     pub metrics_path: Option<String>,
     pub content: crate::content::Content,
     pub workers: Option<usize>,
@@ -62,7 +65,10 @@ impl Config {
         let mut http3 = None;
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
+        let mut logging = crate::access_log::Settings::default();
         let mut idle_pool = None;
+        let mut health_path = None;
+        let mut ready_path = None;
         let mut metrics_path = None;
         let mut content = crate::content::Content::default();
         let dir = path.parent().unwrap_or(Path::new("."));
@@ -155,6 +161,25 @@ impl Config {
                             })?,
                     );
                 }
+                [
+                    "access_log" | "error_log" | "log_format" | "log_rotate" | "request_id",
+                    ..,
+                ] => logging
+                    .parse(&parts, dir)
+                    .map_err(|e| format!("line {line_number}: {e}"))?,
+                ["health" | "ready", p] if p.starts_with('/') && !p.contains(['?', '#']) => {
+                    let slot = if parts[0] == "health" {
+                        &mut health_path
+                    } else {
+                        &mut ready_path
+                    };
+                    if slot.replace((*p).to_owned()).is_some() {
+                        return Err(format!(
+                            "line {line_number}: duplicate {} directive",
+                            parts[0]
+                        ));
+                    }
+                }
                 ["timeout", "header" | "keepalive", ..]
                 | [
                     "trusted_proxy" | "real_ip" | "allow" | "block" | "limit",
@@ -167,7 +192,7 @@ impl Config {
                         .map_err(|e| format!("line {line_number}: {e}"))?,
                 ),
                 ["metrics", p]
-                    if metrics_path.is_none() && p.starts_with('/') && !p.contains('?') =>
+                    if metrics_path.is_none() && p.starts_with('/') && !p.contains(['?', '#']) =>
                 {
                     metrics_path = Some((*p).to_owned())
                 }
@@ -265,6 +290,18 @@ impl Config {
         if previous.is_some_and(|c| c.idle_pool != idle_pool) {
             return Err("changing upstream_idle requires a restart".into());
         }
+        let mut endpoints = HashSet::new();
+        for path in [&metrics_path, &health_path, &ready_path]
+            .into_iter()
+            .flatten()
+        {
+            if !endpoints.insert(path) {
+                return Err(format!(
+                    "metrics, health and ready paths must be distinct: {path}"
+                ));
+            }
+        }
+        logging.validate(site_settings.iter().map(|(_, site)| &site.logs))?;
         policy.validate()?;
         policy.inherit(previous.map(|c| &c.policy));
         crate::rules::validate(&rules)?;
@@ -272,6 +309,15 @@ impl Config {
         for (line, mut site) in site_settings {
             crate::rules::inherit(&mut site.rules, &rules)
                 .map_err(|e| format!("line {line}: {e}"))?;
+            if metrics_path.is_some() {
+                site.metrics = Some(
+                    previous
+                        .and_then(|old| old.sites.get(&site.name))
+                        .filter(|prev| prev.name == site.name)
+                        .and_then(|prev| prev.metrics.clone())
+                        .unwrap_or_default(),
+                );
+            }
             shared.push(Arc::new(site));
         }
         let sites = sites
@@ -315,7 +361,10 @@ impl Config {
             rules,
             metrics,
             metrics_path,
+            logging,
             idle_pool,
+            health_path,
+            ready_path,
             content,
             auto_reload: auto_reload.unwrap_or(false),
             shutdown_timeout,
@@ -349,8 +398,11 @@ impl Config {
     }
 
     pub fn open_logs(&self) -> Result<(), String> {
-        for site in self.sites.values() {
-            site.logs.open()?;
+        self.logging.logs.open()?;
+        for (name, site) in &self.sites {
+            if name == &site.name {
+                site.logs.open()?;
+            }
         }
         Ok(())
     }

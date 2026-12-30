@@ -35,29 +35,59 @@ impl Metrics {
         self.micros.fetch_add(elapsed.as_micros() as u64, Relaxed);
     }
 
-    fn render(&self, config: &Config) -> String {
-        let mut out = String::from("# TYPE plainroute_requests_total counter\n");
+    fn counters(&self, out: &mut String, prefix: &str, labels: &str) {
         for (i, counter) in self.statuses.iter().enumerate() {
             let n = counter.load(Relaxed);
             if n > 0 {
-                let _ = writeln!(out, "plainroute_requests_total{{status=\"{i}\"}} {n}");
+                let _ = writeln!(out, "{prefix}_requests_total{{{labels}status=\"{i}\"}} {n}");
             }
         }
-        let name = "plainroute_request_duration_seconds";
-        let _ = writeln!(out, "# TYPE {name} histogram");
+    }
+
+    fn histogram(&self, out: &mut String, prefix: &str, labels: &str) {
+        let name = format!("{prefix}_request_duration_seconds");
         let mut total = 0;
         for (i, counter) in self.buckets.iter().enumerate() {
             total += counter.load(Relaxed);
             let le = UPPER_MS
                 .get(i)
                 .map_or_else(|| "+Inf".to_owned(), |&ms| (ms as f64 / 1000.).to_string());
-            let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {total}");
+            let _ = writeln!(out, "{name}_bucket{{{labels}le=\"{le}\"}} {total}");
         }
+        let suffix = if labels.is_empty() {
+            String::new()
+        } else {
+            format!("{{{}}}", labels.trim_end_matches(','))
+        };
         let _ = writeln!(
             out,
-            "{name}_count {total}\n{name}_sum {:.6}",
+            "{name}_count{suffix} {total}\n{name}_sum{suffix} {:.6}",
             self.micros.load(Relaxed) as f64 / 1e6
         );
+    }
+
+    fn render(&self, config: &Config) -> String {
+        let mut out = String::from("# TYPE plainroute_requests_total counter\n");
+        self.counters(&mut out, "plainroute", "");
+        out.push_str("# TYPE plainroute_request_duration_seconds histogram\n");
+        self.histogram(&mut out, "plainroute", "");
+        // Only emit bounded, configured site names, never the incoming Host.
+        let sites: Vec<_> = config
+            .sites
+            .iter()
+            .filter(|(k, s)| *k == &s.name)
+            .filter_map(|(name, s)| s.metrics.as_ref().map(|m| (format!("site=\"{name}\","), m)))
+            .collect();
+        if !sites.is_empty() {
+            out.push_str("# TYPE plainroute_site_requests_total counter\n");
+            for (labels, site) in &sites {
+                site.counters(&mut out, "plainroute_site", labels);
+            }
+            out.push_str("# TYPE plainroute_site_request_duration_seconds histogram\n");
+            for (labels, site) in &sites {
+                site.histogram(&mut out, "plainroute_site", labels);
+            }
+        }
         let _ = writeln!(
             out,
             "# TYPE plainroute_connections gauge\nplainroute_connections {}",
@@ -97,4 +127,23 @@ impl Metrics {
         }
         Ok(())
     }
+}
+
+pub async fn probe(session: &mut Session, ready: bool) -> Result<()> {
+    if !matches!(session.req_header().method.as_str(), "GET" | "HEAD") {
+        return crate::headers::error(session, 405).await;
+    }
+    let body = if ready { "ok\n" } else { "unavailable\n" };
+    let head = session.req_header().method == "HEAD";
+    let mut response = ResponseHeader::build(if ready { 200 } else { 503 }, Some(3))?;
+    response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+    response.insert_header("Cache-Control", "no-store")?;
+    response.set_content_length(body.len())?;
+    session
+        .write_response_header(Box::new(response), head)
+        .await?;
+    if !head {
+        session.write_response_body(Some(body.into()), true).await?;
+    }
+    Ok(())
 }

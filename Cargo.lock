@@ -1874,6 +1874,7 @@ dependencies = [
  "cap-std",
  "flate2",
  "futures-util",
+ "getrandom 0.3.4",
  "h2",
  "h3",
  "h3-quinn",
