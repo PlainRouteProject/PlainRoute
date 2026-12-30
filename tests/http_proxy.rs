@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 mod configuration;
 mod content;
+mod migration;
 mod policy;
 mod protocols;
 mod sites;

@@ -8,6 +8,7 @@ mod headers;
 mod http3;
 mod listeners;
 mod metrics;
+mod migrate;
 mod policy;
 mod pool;
 mod rules;
@@ -398,9 +399,12 @@ fn main() {
 fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "run".to_owned());
+    if command == "migrate" {
+        return migrate::run(args);
+    }
     let path = PathBuf::from(args.next().unwrap_or_else(|| "plainroute.conf".to_owned()));
     if args.next().is_some() || !matches!(command.as_str(), "check" | "run" | "reload" | "stop") {
-        return Err("usage: plainroute [check|run|reload|stop] [config-file]".to_owned());
+        return Err("usage: plainroute [check|run|reload|stop] [config-file] or plainroute migrate nginx <file-or-directory> [--check|--draft]".to_owned());
     }
 
     // Resolve the parent, not the file. Editors can replace the file or a symlink.
