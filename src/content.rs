@@ -46,7 +46,7 @@ impl Content {
         Ok(())
     }
 
-    fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.cache.is_some() || !self.choices.is_empty()
     }
 }
@@ -93,9 +93,6 @@ impl Exchange {
         config: &Content,
         https: bool,
     ) -> Result<bool> {
-        if !config.enabled() {
-            return Ok(false);
-        }
         let method = &session.req_header().method;
         if !method.is_safe() {
             if let Some(cache) = &config.cache {

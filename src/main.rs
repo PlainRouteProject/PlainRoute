@@ -220,10 +220,11 @@ impl ProxyHttp for Plainroute {
             }
             // Pin the peer and Host for the entire request, including connection reuse.
             Target::Proxy(pool) => {
-                if ctx
-                    .content
-                    .proxy(session, &ctx.config.content, ctx.https)
-                    .await?
+                if ctx.config.content.enabled()
+                    && ctx
+                        .content
+                        .proxy(session, &ctx.config.content, ctx.https)
+                        .await?
                 {
                     return Ok(true);
                 }

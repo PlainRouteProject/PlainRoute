@@ -19,12 +19,14 @@ pub struct Config {
     pub policy: crate::policy::Policy,
     pub rules: Vec<crate::rules::Rule>,
     pub metrics: Arc<crate::metrics::Metrics>,
+    pub idle_pool: usize,
     pub metrics_path: Option<String>,
     pub content: crate::content::Content,
     pub workers: Option<usize>,
     pub auto_reload: bool,
     pub shutdown_timeout: Duration,
     pub routes: Vec<Route>,
+    by_host: HashMap<String, Vec<usize>>,
     pub sites: HashMap<String, Arc<VirtualHost>>,
     pub pools: HashMap<String, Arc<Pool>>,
     pub connect_timeout: Duration,
@@ -60,6 +62,7 @@ impl Config {
         let mut http3 = None;
         let mut policy = crate::policy::Policy::default();
         let mut rules = Vec::new();
+        let mut idle_pool = None;
         let mut metrics_path = None;
         let mut content = crate::content::Content::default();
         let dir = path.parent().unwrap_or(Path::new("."));
@@ -142,6 +145,16 @@ impl Config {
                 ["compress" | "cache", ..] => content
                     .configure(&parts)
                     .map_err(|e| format!("line {line_number}: {e}"))?,
+                ["upstream_idle", n] if idle_pool.is_none() => {
+                    idle_pool = Some(
+                        n.parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=65536).contains(n))
+                            .ok_or_else(|| {
+                                format!("line {line_number}: expected upstream_idle 1..65536")
+                            })?,
+                    );
+                }
                 ["timeout", "header" | "keepalive", ..]
                 | [
                     "trusted_proxy" | "real_ip" | "allow" | "block" | "limit",
@@ -248,6 +261,10 @@ impl Config {
         if http3 && listeners.tls.is_none() {
             return Err("http3 on requires an HTTPS listener".into());
         }
+        let idle_pool = idle_pool.unwrap_or(128);
+        if previous.is_some_and(|c| c.idle_pool != idle_pool) {
+            return Err("changing upstream_idle requires a restart".into());
+        }
         policy.validate()?;
         policy.inherit(previous.map(|c| &c.policy));
         crate::rules::validate(&rules)?;
@@ -279,7 +296,17 @@ impl Config {
                 target,
             });
         }
+        // Index once per generation. Within a host the first matching prefix
+        // is the longest. Preserve the stable route indices used by reloads.
+        let mut by_host = HashMap::<String, Vec<usize>>::new();
+        for (index, route) in routes.iter().enumerate() {
+            by_host.entry(route.host.clone()).or_default().push(index);
+        }
+        for group in by_host.values_mut() {
+            group.sort_unstable_by_key(|&i| std::cmp::Reverse(routes[i].path_prefix.len()));
+        }
         Ok(Self {
+            by_host,
             listeners,
             sites,
             workers,
@@ -288,6 +315,7 @@ impl Config {
             rules,
             metrics,
             metrics_path,
+            idle_pool,
             content,
             auto_reload: auto_reload.unwrap_or(false),
             shutdown_timeout,
@@ -303,9 +331,15 @@ impl Config {
         if self.sites.is_empty() {
             return None;
         }
-        let key = host.to_ascii_lowercase();
-        let entry = self.sites.get_key_value(&key).or_else(|| {
-            if self.routes.iter().any(|r| r.host == key && r.host != "*") {
+        let lower;
+        let key = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = host.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            host
+        };
+        let entry = self.sites.get_key_value(key).or_else(|| {
+            if key != "*" && self.by_host.contains_key(key) {
                 None
             } else {
                 self.sites.get_key_value("*")
@@ -323,20 +357,34 @@ impl Config {
 
     pub fn find_route(&self, host: &str, path: &str) -> Option<usize> {
         let host = host.split(':').next().unwrap_or(host);
-        // A wildcard site is a separate virtual host. Never fall through to
-        // its routes after selecting a named legacy route or another site.
-        let named = !self.sites.is_empty()
-            && (self.sites.contains_key(&host.to_ascii_lowercase())
-                || (host != "*" && self.sites.contains_key("*")));
-        self.routes
-            .iter()
-            .enumerate()
-            .filter(|(_, route)| {
-                ((route.host == "*" && !named) || route.host.eq_ignore_ascii_case(host))
-                    && path_matches(&route.path_prefix, path)
-            })
-            .max_by_key(|(_, route)| (route.host != "*", route.path_prefix.len()))
-            .map(|(index, _)| index)
+        if let [route] = self.routes.as_slice() {
+            return ((route.host == "*" || route.host.eq_ignore_ascii_case(host))
+                && path_matches(&route.path_prefix, path))
+            .then_some(0);
+        }
+        let lower;
+        let key = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = host.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            host
+        };
+        let find = |name: &str| {
+            self.by_host
+                .get(name)?
+                .iter()
+                .copied()
+                .find(|&i| path_matches(&self.routes[i].path_prefix, path))
+        };
+        // A selected site owns its entire namespace. Wildcard legacy routes
+        // remain available only to legacy hosts.
+        find(key).or_else(|| {
+            if key == "*" || self.sites.contains_key(key) || self.sites.contains_key("*") {
+                None
+            } else {
+                find("*")
+            }
+        })
     }
 }
 

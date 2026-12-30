@@ -12,6 +12,7 @@ mod admission;
 mod configuration;
 mod content;
 mod migration;
+mod observability;
 mod policy;
 mod protocols;
 mod resilience;

@@ -167,7 +167,10 @@ impl Server {
 
 async fn accept(ep: Endpoint, addr: SocketAddr, active: Active, mut stop: Shutdown) {
     let proxy = Arc::new(http_proxy(
-        &Arc::new(ServerConf::default()),
+        &Arc::new(ServerConf {
+            upstream_keepalive_pool_size: active.borrow().idle_pool,
+            ..Default::default()
+        }),
         Plainroute {
             config: active.clone(),
         },

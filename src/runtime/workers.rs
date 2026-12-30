@@ -40,7 +40,10 @@ impl Workers {
             workers: Vec::with_capacity(count),
             next: 0,
         };
-        let conf = Arc::new(ServerConf::default());
+        let conf = Arc::new(ServerConf {
+            upstream_keepalive_pool_size: config.borrow().idle_pool,
+            ..Default::default()
+        });
         for i in 0..count {
             // Check for new socket events regularly even with a busy task queue.
             let rt = Builder::new_current_thread()
