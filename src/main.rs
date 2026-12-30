@@ -11,6 +11,7 @@ mod metrics;
 mod migrate;
 mod policy;
 mod pool;
+mod resilience;
 mod rules;
 mod runtime;
 mod static_files;
@@ -228,7 +229,7 @@ impl ProxyHttp for Plainroute {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        upstream_request.insert_header("Host", ctx.selected()?.host.as_str())?;
+        upstream_request.insert_header("Host", ctx.selected()?.host_header.clone())?;
         upstream_request.remove_header("Forwarded");
         upstream_request.remove_header("X-Real-IP");
         let forwarded_headers: Vec<_> = upstream_request
@@ -313,6 +314,9 @@ impl ProxyHttp for Plainroute {
             .response_written()
             .map(|header| header.status.as_u16())
             .unwrap_or(0);
+        if let Some(upstream) = &mut ctx.upstream {
+            upstream.finish(status, error);
+        }
         if ctx.config.metrics_path.is_some() {
             ctx.config.metrics.record(status, ctx.started.elapsed());
         }
@@ -339,6 +343,34 @@ impl ProxyHttp for Plainroute {
             )
         };
         logs.emit(line, failed).await;
+    }
+
+    fn fail_to_connect(
+        &self,
+        session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        let retry = ctx
+            .upstream
+            .as_mut()
+            .is_some_and(|s| s.connect_failed(session, &e));
+        e.set_retry(retry);
+        e
+    }
+
+    fn error_while_proxy(
+        &self,
+        _peer: &HttpPeer,
+        _session: &mut Session,
+        mut e: Box<Error>,
+        _ctx: &mut Self::CTX,
+        _reused: bool,
+    ) -> Box<Error> {
+        // After connecting we cannot establish whether the origin processed the request.
+        e.set_retry(false);
+        e
     }
 
     async fn fail_to_proxy(

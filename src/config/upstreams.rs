@@ -10,6 +10,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::parse_duration;
 use crate::pool::{Balance, HealthCheck, Pool, Upstream};
+use crate::resilience::{Policy, Threshold};
 
 pub(super) fn parse_pool<'a>(
     lines: &mut impl Iterator<Item = (usize, &'a str)>,
@@ -20,6 +21,8 @@ pub(super) fn parse_pool<'a>(
     let mut servers: Vec<Upstream> = Vec::new();
     let mut health = None;
     let mut balance = None;
+    let mut retries = None;
+    let mut policy = Policy::default();
     for (number, line) in lines {
         let parts: Vec<_> = line.split_whitespace().collect();
         match parts.as_slice() {
@@ -48,6 +51,35 @@ pub(super) fn parse_pool<'a>(
             ["balance", ..] => {
                 return Err(format!("line {number}: expected one balance directive"));
             }
+            ["retry", count] if retries.is_none() => {
+                retries = Some(
+                    count
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| *n <= 15)
+                        .ok_or_else(|| format!("line {number}: expected retry 0 to 15"))?,
+                );
+            }
+            ["circuit_breaker", count, "cooldown", value] if policy.breaker.is_none() => {
+                let failures = count
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        format!("line {number}: expected a positive circuit_breaker threshold")
+                    })?;
+                let cooldown = resilience_duration(number, "cooldown", value)?;
+                policy.breaker = Some(Threshold { failures, cooldown });
+            }
+            ["dns_refresh", value] if policy.dns_refresh.is_none() => {
+                policy.dns_refresh = Some(resilience_duration(number, "dns_refresh", value)?);
+            }
+            ["retry" | "circuit_breaker" | "dns_refresh", ..] => {
+                return Err(format!(
+                    "line {number}: duplicate or malformed {} in pool '{name}'",
+                    parts[0]
+                ));
+            }
             ["health", path, options @ ..] => {
                 if health.is_some() {
                     return Err(format!(
@@ -64,20 +96,31 @@ pub(super) fn parse_pool<'a>(
                         "line {start}: pool '{name}' needs at least one server"
                     ));
                 }
+                policy.retries = retries.unwrap_or(0);
                 return Ok(Pool::with_balance(
                     servers,
                     health,
                     balance.unwrap_or(Balance::RoundRobin),
-                ));
+                )
+                .with_policy(policy));
             }
             _ => {
                 return Err(format!(
-                    "line {number}: expected server, health, balance, or }} in pool '{name}'"
+                    "line {number}: expected server, health, balance, retry, circuit_breaker, dns_refresh, or }} in pool '{name}'"
                 ));
             }
         }
     }
     Err(format!("line {start}: unclosed pool '{name}'"))
+}
+
+fn resilience_duration(line: usize, field: &str, value: &str) -> Result<Duration, String> {
+    let d = parse_duration(value, field).map_err(|e| format!("line {line}: {e}"))?;
+    if d > Duration::from_secs(86400) || (field == "dns_refresh" && d < Duration::from_millis(100))
+    {
+        return Err(format!("line {line}: {field} exceeds allowed range"));
+    }
+    Ok(d)
 }
 
 pub(super) fn parse_health(path: &str, options: &[&str]) -> Result<HealthCheck, String> {
@@ -193,14 +236,14 @@ fn parse_peer(
         Some(_) => format!("{host}:{port}"),
         None => host.to_owned(),
     };
-    Ok(Upstream::new(
+    Upstream::new(
         address,
         host_header,
         server_name,
         ca,
         h2,
         weight.unwrap_or(1),
-    ))
+    )
 }
 
 fn load_ca(path: &Path) -> Result<Arc<[WrappedX509]>, String> {

@@ -170,7 +170,7 @@ The optional `health /health` line starts an independent HTTP GET check for each
 
 To customize the defaults, write `health /ready every 5s timeout 2s`. The interval is the wait after each check finishes. The timeout covers connecting through receipt of the final response headers. Both accept `ms` and `s`. Leave out the health line to rotate over all servers without probes.
 
-With no healthy server, including before the first success, a matching route returns `503`. A failure between checks can still return `502` or `504`. The proxy does not replay a request on another server.
+With no healthy server, including before the first success, a matching route returns `503`. A failure between checks can still return `502` or `504`. See [upstream resilience](docs/upstreams.md#resilience) for optional pre-send connection retries, circuit breaking and DNS refresh.
 
 Run two local HTTP services with a working `/health` endpoint on ports 3000 and 3001. Validate the file with `cargo run --locked -- check plainroute.pool.conf` and start the proxy with `cargo run --locked -- run plainroute.pool.conf`. In another terminal, repeat `curl.exe -H "Host: example.test" http://127.0.0.1:8080/` and watch the `upstream` field in the access log.
 

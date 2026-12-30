@@ -9,21 +9,25 @@ use std::sync::{
 use std::time::Duration;
 
 use pingora::connectors::http::Connector;
-use pingora::prelude::{HttpPeer, RequestHeader, Result};
+use pingora::prelude::{Error, ErrorSource, HttpPeer, RequestHeader, Result, Session};
 use pingora::utils::tls::WrappedX509;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-#[derive(Debug)]
+use crate::resilience::{Circuit, Policy, Threshold, retryable};
+
+#[derive(Debug, Clone)]
 pub struct Upstream {
     pub addr: SocketAddr,
     pub host: String,
+    pub host_header: http::HeaderValue,
     server_name: Option<String>,
     ca: Option<Arc<[WrappedX509]>>,
     h2: bool,
     weight: u16,
     group_key: u64,
     active: Arc<AtomicUsize>,
+    circuit: Option<Arc<Circuit>>,
 }
 
 impl Upstream {
@@ -34,7 +38,9 @@ impl Upstream {
         ca: Option<Arc<[WrappedX509]>>,
         h2: bool,
         weight: u16,
-    ) -> Self {
+    ) -> std::result::Result<Self, String> {
+        let host_header = http::HeaderValue::try_from(host.as_str())
+            .map_err(|_| "invalid upstream host header".to_owned())?;
         // Pingora's connection pool key does not include per-peer roots or ALPN.
         // Never reuse a connection authenticated with a different trust policy.
         let mut group = DefaultHasher::new();
@@ -43,16 +49,18 @@ impl Upstream {
         for cert in ca.iter().flat_map(|certs| certs.iter()) {
             cert.borrow_raw_cert().hash(&mut group);
         }
-        Self {
+        Ok(Self {
             addr,
             host,
+            host_header,
             server_name,
             ca,
             h2,
             weight,
             group_key: group.finish(),
             active: Arc::default(),
-        }
+            circuit: None,
+        })
     }
 
     pub fn peer(&self) -> HttpPeer {
@@ -103,6 +111,56 @@ pub enum Balance {
 pub struct Selection {
     server: Arc<Upstream>,
     tracked: bool,
+    trial: Option<(Threshold, u64)>,
+    attempts: Option<Box<Attempts>>,
+}
+
+struct Attempts {
+    pool: Arc<Pool>,
+    tried: Vec<usize>,
+}
+
+impl Selection {
+    fn report(&mut self, success: Option<bool>) {
+        if let Some((threshold, epoch)) = self.trial.take()
+            && let Some(circuit) = &self.server.circuit
+        {
+            circuit.finish(epoch, threshold, success);
+        }
+    }
+
+    pub fn finish(&mut self, status: u16, error: Option<&Error>) {
+        if self.trial.is_none() {
+            return;
+        }
+        let result = match error {
+            Some(e) if *e.esource() == ErrorSource::Upstream => Some(false),
+            Some(_) => None,
+            None if status > 0 => Some(status < 500),
+            None => None,
+        };
+        self.report(result);
+    }
+
+    /// This hook runs only before Pingora has acquired an upstream session.
+    pub fn connect_failed(&mut self, session: &mut Session, error: &Error) -> bool {
+        self.report(Some(false));
+        let Some(mut attempts) = self.attempts.take() else {
+            return false;
+        };
+        if attempts.tried.len() > usize::from(attempts.pool.policy.retries)
+            || !retryable(session, error)
+        {
+            return false;
+        }
+        let Some((mut selected, index)) = attempts.pool.pick(&attempts.tried) else {
+            return false;
+        };
+        attempts.tried.push(index);
+        selected.attempts = Some(attempts);
+        *self = selected;
+        true
+    }
 }
 
 impl Deref for Selection {
@@ -114,6 +172,7 @@ impl Deref for Selection {
 
 impl Drop for Selection {
     fn drop(&mut self) {
+        self.report(None);
         if self.tracked {
             self.server.active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -124,10 +183,19 @@ impl Drop for Selection {
 pub struct Pool {
     servers: Vec<Arc<Upstream>>,
     health: Option<HealthCheck>,
-    ready: RwLock<Vec<usize>>,
+    ready: RwLock<Ready>,
+    policy: Policy,
     next: AtomicUsize,
     balance: Balance,
     scheduler: Option<Mutex<Scheduler>>,
+}
+
+#[derive(Debug, Default)]
+struct Ready {
+    indices: Vec<usize>,
+    // Only store a replacement when DNS has actually changed. Existing leases
+    // own their address, TLS settings and circuit until the request finishes.
+    resolved: HashMap<usize, Arc<Upstream>>,
 }
 
 #[derive(Debug)]
@@ -155,7 +223,7 @@ impl Pool {
                 candidates: Vec::new(),
             })
         });
-        let ready = if health.is_none() && scheduler.is_some() {
+        let ready = if health.is_none() {
             (0..servers.len()).collect()
         } else {
             Vec::new()
@@ -163,41 +231,66 @@ impl Pool {
         Self {
             servers: servers.into_iter().map(Arc::new).collect(),
             health,
-            ready: RwLock::new(ready),
+            ready: RwLock::new(Ready {
+                indices: ready,
+                ..Default::default()
+            }),
+            policy: Policy::default(),
             next: AtomicUsize::new(0),
             balance,
             scheduler,
         }
     }
 
+    pub fn with_policy(mut self, policy: Policy) -> Self {
+        self.policy = policy;
+        if policy.breaker.is_some() {
+            for server in &mut self.servers {
+                Arc::get_mut(server)
+                    .expect("pool not yet published")
+                    .circuit = Some(Arc::default());
+            }
+        }
+        self
+    }
+
     // Called while constructing a candidate, before routes refer to it.
     pub fn reuse(mut self, previous: Option<&Arc<Self>>) -> Arc<Self> {
         if let Some(old) = previous {
-            if self.health == old.health
+            let ready = old.ready.read().unwrap_or_else(|e| e.into_inner());
+            if self.policy == old.policy
+                && ready.resolved.is_empty()
+                && self.health == old.health
                 && self.servers == old.servers
                 && self.balance == old.balance
             {
                 return Arc::clone(old);
             }
-            let ready = old.ready.read().unwrap_or_else(|e| e.into_inner());
             for (i, server) in self.servers.iter_mut().enumerate() {
-                let Some(j) = old
-                    .servers
-                    .iter()
-                    .position(|old| old.same_transport(server))
-                else {
+                let Some(j) = old.servers.iter().enumerate().position(|(idx, initial)| {
+                    ready
+                        .resolved
+                        .get(&idx)
+                        .unwrap_or(initial)
+                        .same_transport(server)
+                }) else {
                     continue;
                 };
                 if let Some(new) = Arc::get_mut(server) {
-                    new.active = Arc::clone(&old.servers[j].active);
+                    let current = ready.resolved.get(&j).unwrap_or(&old.servers[j]);
+                    new.active = Arc::clone(&current.active);
+                    if old.policy.breaker == self.policy.breaker {
+                        new.circuit = current.circuit.clone();
+                    }
                 }
                 if self.health.is_some()
                     && self.health == old.health
-                    && ready.binary_search(&j).is_ok()
+                    && ready.indices.binary_search(&j).is_ok()
                 {
                     self.ready
                         .get_mut()
                         .unwrap_or_else(|e| e.into_inner())
+                        .indices
                         .push(i);
                 }
             }
@@ -209,44 +302,103 @@ impl Pool {
         self.servers.len()
     }
 
-    pub fn healthy_servers(&self) -> usize {
-        if self.health.is_none() {
-            return self.total_servers();
-        }
-        self.ready.read().unwrap_or_else(|e| e.into_inner()).len()
+    fn current<'a>(&'a self, ready: &'a Ready, i: usize) -> &'a Arc<Upstream> {
+        ready.resolved.get(&i).unwrap_or(&self.servers[i])
     }
 
-    pub fn select(&self) -> Option<Selection> {
+    fn available(&self, ready: &Ready, i: usize) -> bool {
+        self.policy.breaker.is_none_or(|threshold| {
+            self.current(ready, i)
+                .circuit
+                .as_ref()
+                .is_some_and(|c| c.available(threshold))
+        })
+    }
+
+    pub fn healthy_servers(&self) -> usize {
+        let ready = self.ready.read().unwrap_or_else(|e| e.into_inner());
+        ready
+            .indices
+            .iter()
+            .filter(|&&i| self.available(&ready, i))
+            .count()
+    }
+
+    pub fn select(self: &Arc<Self>) -> Option<Selection> {
+        let (mut lease, index) = self.pick(&[])?;
+        if self.policy.retries > 0 && self.servers.len() > 1 {
+            lease.attempts = Some(Box::new(Attempts {
+                pool: Arc::clone(self),
+                tried: vec![index],
+            }));
+        }
+        Some(lease)
+    }
+
+    fn pick(&self, tried: &[usize]) -> Option<(Selection, usize)> {
         // Preserve the lock-free fast path for direct routes and plain pools.
-        if self.health.is_none() && self.scheduler.is_none() {
+        if self.health.is_none()
+            && self.scheduler.is_none()
+            && self.policy.breaker.is_none()
+            && self.policy.dns_refresh.is_none()
+            && tried.is_empty()
+        {
             let index = match self.servers.len() {
                 0 => return None,
                 1 => 0,
                 n => self.next.fetch_add(1, Ordering::Relaxed) % n,
             };
-            return Some(self.lease(index));
+            return Some((self.lease(&self.servers[index])?, index));
         }
-        let ready = self.ready.read().unwrap_or_else(|err| err.into_inner());
-        if ready.is_empty() {
-            return None;
+        let ready = self.ready.read().unwrap_or_else(|e| e.into_inner());
+        let mut filtered = Vec::new();
+        let indices = if self.policy.breaker.is_some() || !tried.is_empty() {
+            filtered.extend(
+                ready
+                    .indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| !tried.contains(&i) && self.available(&ready, i)),
+            );
+            &filtered
+        } else {
+            &ready.indices
+        };
+        let mut candidates = indices.as_slice();
+        let mut state = self
+            .scheduler
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        while !candidates.is_empty() {
+            let index = match &mut state {
+                Some(s) => self.schedule(candidates, s),
+                None => candidates[self.next.fetch_add(1, Ordering::Relaxed) % candidates.len()],
+            };
+            if let Some(lease) = self.lease(self.current(&ready, index)) {
+                return Some((lease, index));
+            }
+            // A concurrent request claimed the half-open trial after the scan.
+            filtered.retain(|i| *i != index);
+            candidates = filtered.as_slice();
         }
-        if let Some(scheduler) = &self.scheduler {
-            // Reserve before unlocking so simultaneous requests see each other.
-            let mut state = scheduler.lock().unwrap_or_else(|err| err.into_inner());
-            let index = self.schedule(&ready, &mut state);
-            return Some(self.lease(index));
-        }
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % ready.len();
-        Some(self.lease(ready[index]))
+        None
     }
 
-    fn lease(&self, index: usize) -> Selection {
-        let server = Arc::clone(&self.servers[index]);
+    fn lease(&self, server: &Arc<Upstream>) -> Option<Selection> {
+        let trial = match self.policy.breaker {
+            Some(rule) => Some((rule, server.circuit.as_ref()?.begin(rule)?)),
+            None => None,
+        };
         let tracked = self.balance == Balance::Least;
         if tracked {
             server.active.fetch_add(1, Ordering::Relaxed);
         }
-        Selection { server, tracked }
+        Some(Selection {
+            server: server.clone(),
+            tracked,
+            trial,
+            attempts: None,
+        })
     }
 
     // Compare active / weight as integer ratios without rounding. Take each
@@ -296,9 +448,44 @@ impl Pool {
         best
     }
 
-    // Keep the configured order even when probes complete out of order.
+    fn dns_target(&self, index: usize) -> Option<(String, Duration)> {
+        let every = self.policy.dns_refresh?;
+        let authority = self.servers[index]
+            .host
+            .parse::<http::uri::Authority>()
+            .ok()?;
+        let hostname = authority.host().trim_matches(['[', ']']);
+        hostname
+            .parse::<std::net::IpAddr>()
+            .is_err()
+            .then(|| (hostname.to_owned(), every))
+    }
+
+    fn snapshot(&self, index: usize) -> Arc<Upstream> {
+        let ready = self.ready.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(self.current(&ready, index))
+    }
+
+    fn replace_address(&self, index: usize, addr: SocketAddr) {
+        let mut ready = self.ready.write().unwrap_or_else(|e| e.into_inner());
+        let mut replacement = (*self.servers[index]).clone();
+        replacement.addr = addr;
+        // A new address starts with its own passive health history. Active
+        // probes must succeed at the new address before it can accept traffic.
+        replacement.circuit = self.policy.breaker.map(|_| Arc::default());
+        ready.resolved.insert(index, Arc::new(replacement));
+        if self.health.is_some() {
+            self.update_ready(&mut ready.indices, index, false);
+        }
+    }
+
     fn set_ready(&self, index: usize, healthy: bool) {
         let mut ready = self.ready.write().unwrap_or_else(|err| err.into_inner());
+        self.update_ready(&mut ready.indices, index, healthy);
+    }
+
+    // Keep the configured order even when probes complete out of order.
+    fn update_ready(&self, ready: &mut Vec<usize>, index: usize, healthy: bool) {
         match (ready.binary_search(&index), healthy) {
             (Err(pos), true) => ready.insert(pos, index),
             (Ok(pos), false) => {
@@ -340,7 +527,7 @@ impl HealthCheck {
             };
             request.set_uri(uri);
         } else {
-            request.insert_header("Host", server.host.as_str())?;
+            request.insert_header("Host", server.host_header.clone())?;
             request.insert_header("Connection", "close")?;
         }
         session.write_request_header(Box::new(request)).await?;
@@ -376,35 +563,89 @@ impl HealthChecks {
         self.tasks
             .retain(|name, (pool, _)| pools.get(name).is_some_and(|new| Arc::ptr_eq(pool, new)));
         for (name, pool) in pools {
-            if pool.health.is_none() || self.tasks.contains_key(name) {
+            if (pool.health.is_none() && pool.policy.dns_refresh.is_none())
+                || self.tasks.contains_key(name)
+            {
                 continue;
             }
             let mut checks = JoinSet::new();
             for index in 0..pool.servers.len() {
+                let dns = pool.dns_target(index);
+                if pool.health.is_none() && dns.is_none() {
+                    continue;
+                }
                 let pool = Arc::clone(pool);
                 let name = name.clone();
                 let connector = Arc::clone(&self.connector);
                 checks.spawn(async move {
-                    let Some(check) = &pool.health else { return };
-                    let server = &pool.servers[index];
-                    let mut previous = None;
                     loop {
-                        let healthy = matches!(
-                            timeout(check.timeout, check.probe(&connector, server)).await,
-                            Ok(Ok(true))
-                        );
-                        if previous != Some(healthy) {
-                            pool.set_ready(index, healthy);
-                            let state = if healthy { "healthy" } else { "unhealthy" };
-                            eprintln!("health pool={name} server={} state={state}", server.host);
-                            previous = Some(healthy);
+                        let server = pool.snapshot(index);
+                        // Only one task publishes health for this member. A DNS
+                        // change cancels any in-flight probe for its old address.
+                        tokio::select! {
+                            addr = next_address(&name, &server, dns.as_ref()) => {
+                                pool.replace_address(index, addr);
+                                eprintln!("dns pool={name} server={} address={addr}",server.host);
+                            }
+                            () = probe_loop(&pool, index, &name, &server, &connector) => break,
                         }
-                        sleep(check.every).await;
                     }
                 });
             }
             self.tasks.insert(name.clone(), (Arc::clone(pool), checks));
         }
+    }
+}
+
+async fn next_address(
+    name: &str,
+    server: &Upstream,
+    target: Option<&(String, Duration)>,
+) -> SocketAddr {
+    let Some((host, every)) = target else {
+        return std::future::pending().await;
+    };
+    let mut failed = false;
+    loop {
+        sleep(*every).await;
+        // Limit this task to one outstanding OS resolver call. A slow or
+        // failed lookup leaves both traffic and probes on the last address.
+        let result = tokio::net::lookup_host((host.as_str(), server.addr.port())).await;
+        match result.ok().and_then(|mut addresses| addresses.next()) {
+            Some(addr) if addr != server.addr => return addr,
+            Some(_) => failed = false,
+            None if !failed => {
+                eprintln!("dns pool={name} server={} state=lookup_failed", server.host);
+                failed = true;
+            }
+            None => {}
+        }
+    }
+}
+
+async fn probe_loop(
+    pool: &Pool,
+    index: usize,
+    name: &str,
+    server: &Upstream,
+    connector: &Connector,
+) {
+    let Some(check) = &pool.health else {
+        return std::future::pending().await;
+    };
+    let mut previous = None;
+    loop {
+        let healthy = matches!(
+            timeout(check.timeout, check.probe(connector, server)).await,
+            Ok(Ok(true))
+        );
+        if previous != Some(healthy) {
+            pool.set_ready(index, healthy);
+            let state = if healthy { "healthy" } else { "unhealthy" };
+            eprintln!("health pool={name} server={} state={state}", server.host);
+            previous = Some(healthy);
+        }
+        sleep(check.every).await;
     }
 }
 
@@ -418,7 +659,7 @@ mod tests {
             .enumerate()
             .map(|(i, w)| {
                 let addr = SocketAddr::from(([127, 0, 0, 1], 8080 + i as u16));
-                Upstream::new(addr, addr.to_string(), None, None, false, w)
+                Upstream::new(addr, addr.to_string(), None, None, false, w).unwrap()
             })
             .collect();
         Pool::with_balance(
@@ -433,9 +674,79 @@ mod tests {
     }
 
     #[test]
+    fn invalid_upstream_header_returns_an_error() {
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        assert!(Upstream::new(addr, "bad\nhost".into(), None, None, false, 1).is_err());
+    }
+
+    #[test]
+    fn dns_changes_replace_only_the_address_and_wait_for_active_checks() {
+        let old = "127.0.0.1:8080".parse().unwrap();
+        let new = "127.0.0.2:8080".parse().unwrap();
+        let server = Upstream::new(
+            old,
+            "backend.test:8080".into(),
+            Some("secure.test".into()),
+            None,
+            true,
+            3,
+        )
+        .unwrap();
+        let policy = Policy {
+            dns_refresh: Some(Duration::from_secs(30)),
+            breaker: Some(Threshold {
+                failures: 1,
+                cooldown: Duration::from_secs(30),
+            }),
+            ..Policy::default()
+        };
+        let pool = Arc::new(
+            Pool::new(vec![server], pool(Balance::RoundRobin, [1, 1]).health).with_policy(policy),
+        );
+        assert_eq!(pool.dns_target(0).unwrap().0, "backend.test");
+        pool.set_ready(0, true);
+        let mut old_lease = pool.select().unwrap();
+        pool.replace_address(0, new);
+        assert!(pool.select().is_none());
+        old_lease.finish(503, None);
+        pool.set_ready(0, true);
+        let current = pool.select().unwrap();
+        assert_eq!(current.addr, new);
+        assert_eq!(old_lease.addr, old);
+        assert_eq!(current.server_name.as_deref(), Some("secure.test"));
+        assert_eq!(current.host, "backend.test:8080");
+        assert_eq!(current.host_header, "backend.test:8080");
+        assert!(current.h2);
+        assert_eq!(current.weight, 3);
+        assert_eq!(current.group_key, old_lease.group_key);
+        assert!(Arc::ptr_eq(&current.active, &old_lease.active));
+    }
+
+    #[tokio::test]
+    async fn dns_refresh_updates_a_pool_without_active_probes() {
+        let initial: SocketAddr = "192.0.2.1:8080".parse().unwrap();
+        let server = Upstream::new(initial, "localhost:8080".into(), None, None, false, 1).unwrap();
+        let pool = Arc::new(Pool::new(vec![server], None).with_policy(Policy {
+            dns_refresh: Some(Duration::from_millis(100)),
+            ..Policy::default()
+        }));
+        let mut checks = HealthChecks::new();
+        checks.update(&HashMap::from([("api".into(), pool.clone())]));
+        timeout(Duration::from_secs(5), async {
+            while !pool.select().unwrap().addr.ip().is_loopback() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("localhost should be re-resolved by the background task");
+        checks.update(&HashMap::new());
+        assert!(checks.tasks.is_empty());
+    }
+
+    #[test]
     fn both_policies_skip_unhealthy_nodes_and_resume_weighted_distribution() {
         for policy in [Balance::RoundRobin, Balance::Least] {
-            let pool = pool(policy, [3, 1]);
+            let pool = Arc::new(pool(policy, [3, 1]));
             assert_eq!(pool.total_servers(), 2);
             assert_eq!(pool.healthy_servers(), 0);
             assert!(pool.select().is_none());
@@ -460,7 +771,7 @@ mod tests {
 
     #[test]
     fn a_busy_server_does_not_build_up_tiebreak_credit() {
-        let pool = pool(Balance::Least, [3, 1]);
+        let pool = Arc::new(pool(Balance::Least, [3, 1]));
         pool.set_ready(0, true);
         pool.set_ready(1, true);
         let busy = pool.select().unwrap();

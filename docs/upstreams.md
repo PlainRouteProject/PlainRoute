@@ -7,7 +7,7 @@ listen 127.0.0.1:8080
 route example.test / -> https://api.example.test
 ```
 
-Use a URL containing only the scheme, host and optional port. The default port is 80 for HTTP and 443 for HTTPS. Plainroute resolves each hostname to one address when it loads the configuration. Reload to pick up a DNS change.
+Use a URL containing only the scheme, host and optional port. The default port is 80 for HTTP and 443 for HTTPS. Plainroute resolves each hostname to one address when it loads the configuration. Reload to pick up a DNS change, or set [`dns_refresh`](#resilience) on a named pool.
 
 ## Trust a private certificate authority
 
@@ -39,6 +39,33 @@ The default policy is `balance round_robin`. Each weight is an integer from 1 th
 For work that varies in duration, add `balance least_connections` inside the pool. Plainroute chooses the lowest count of active requests divided by weight. Weighted round robin breaks ties. Each WebSocket occupies one slot until the tunnel closes. Each active HTTP/2 stream counts separately. Idle keep-alive connections do not affect selection.
 
 Both policies exclude unhealthy servers. With a `health` directive, every server starts out of rotation until a GET returns a 2xx status. An error, timeout or other status removes the server until its next success. If no server is ready, the client receives `503`. Without checks all servers are eligible immediately.
+
+## Resilience
+
+These optional settings apply to a named pool. Each is disabled by default.
+
+```text
+listen 127.0.0.1:8080
+timeout connect 500ms
+
+pool api {
+    server https://api1.internal
+    server https://api2.internal
+    retry 1
+    circuit_breaker 3 cooldown 10s
+    dns_refresh 30s
+}
+
+route example.test / -> api
+```
+
+**Retry a connection.** `retry 1` allows one extra attempt on a different eligible server if the initial connection fails or times out. Set the number of extra attempts from 0 to 15. Each attempt gets its own connect timeout. Plainroute tries each member at most once per request. It only retries bodyless `GET` and `HEAD` requests before sending anything upstream. Requests with `Upgrade`, `Expect` or `Transfer-Encoding` are excluded. Responses, certificate failures and disconnects after sending a request never trigger a retry.
+
+**Temporarily skip a failing server.** `circuit_breaker 3 cooldown 10s` opens that server's circuit after three consecutive upstream failures. Connection failures count even when another server handles the request. Upstream transport errors and HTTP 5xx responses also count. A successful exchange with a status below 500 clears the failure count. Client cancellations leave it unchanged. After the cooldown one request can test the server. Success restores normal traffic and failure restarts the cooldown. If you also configure `health`, the server must pass its active check to receive traffic. When no server is eligible, Plainroute returns `503`.
+
+**Refresh hostnames.** `dns_refresh 30s` asks the system resolver for each hostname every 30 seconds. The first returned address is used. A failed refresh keeps the last address. After an address change, existing requests continue on their original connections. New requests use the replacement address with the same HTTP authority, TLS name, trust settings and protocol. Its passive history starts fresh and any configured active check must succeed first. IP literals are skipped.
+
+Use positive durations in `ms` or `s`, up to `86400s`. The minimum refresh interval is `100ms`. The circuit threshold accepts 1 through 65535 consecutive failures. Run `cargo test --test http_proxy resilience::` for loopback tests.
 
 ## HTTP/2, gRPC and WebSocket
 

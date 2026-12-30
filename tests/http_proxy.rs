@@ -13,6 +13,7 @@ mod content;
 mod migration;
 mod policy;
 mod protocols;
+mod resilience;
 mod sites;
 mod static_files;
 mod tls;
