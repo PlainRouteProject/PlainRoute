@@ -552,8 +552,13 @@ fn run() -> std::result::Result<(), String> {
         return migrate::run(args);
     }
     let path = PathBuf::from(args.next().unwrap_or_else(|| "plainroute.conf".to_owned()));
-    if args.next().is_some() || !matches!(command.as_str(), "check" | "run" | "reload" | "stop") {
-        return Err("usage: plainroute [check|run|reload|stop] [config-file] or plainroute migrate nginx <file-or-directory> [--check|--draft]".to_owned());
+    if args.next().is_some()
+        || !matches!(
+            command.as_str(),
+            "check" | "run" | "reload" | "stop" | "upgrade"
+        )
+    {
+        return Err("usage: plainroute [check|run|reload|stop|upgrade] [config-file] or plainroute migrate nginx <file-or-directory> [--check|--draft]".to_owned());
     }
 
     // Resolve the parent, not the file. Editors can replace the file or a symlink.
@@ -575,10 +580,10 @@ fn run() -> std::result::Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start runtime: {e}"))?;
-    let result = if command == "run" {
+    let result = if matches!(command.as_str(), "run" | "upgrade") {
         let input = read_config(&path)?;
         let config = input.load(&path, None)?;
-        runtime.block_on(runtime::serve(path, input, config))
+        runtime.block_on(runtime::serve(path, input, config, command == "upgrade"))
     } else {
         runtime.block_on(control::send(&path, &command))
     };

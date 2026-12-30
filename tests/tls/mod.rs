@@ -12,7 +12,7 @@ const TLS: &str = "tls cert.pem key.pem";
 mod http3;
 mod listeners;
 
-fn identity() -> CertifiedKey {
+pub(super) fn identity() -> CertifiedKey {
     generate_simple_self_signed(vec!["example.test".into()]).unwrap()
 }
 
@@ -21,7 +21,7 @@ fn install(directory: &Path, pair: &CertifiedKey) {
     fs::write(directory.join("key.pem"), pair.key_pair.serialize_pem()).unwrap();
 }
 
-fn start(server: &TestServer, pair: &CertifiedKey) -> Proxy {
+pub(super) fn start(server: &TestServer, pair: &CertifiedKey) -> Proxy {
     Proxy::with_files(
         &format!(
             "{TLS}\nroute example.test / -> http://127.0.0.1:{}",
@@ -31,7 +31,10 @@ fn start(server: &TestServer, pair: &CertifiedKey) -> Proxy {
     )
 }
 
-fn https(port: u16, pair: &CertifiedKey) -> BufReader<StreamOwned<ClientConnection, TcpStream>> {
+pub(super) fn https(
+    port: u16,
+    pair: &CertifiedKey,
+) -> BufReader<StreamOwned<ClientConnection, TcpStream>> {
     https_for(port, pair, "example.test", true)
 }
 

@@ -11,6 +11,20 @@ use tokio::time::timeout;
 pub use platform::Server;
 const RELOAD: u8 = 1;
 const STOP: u8 = 2;
+#[cfg(target_os = "linux")]
+const UPGRADE: u8 = 3;
+
+#[cfg(target_os = "linux")]
+pub async fn connect_upgrade(path: &Path) -> Result<tokio::net::UnixStream, String> {
+    timeout(IO_TIMEOUT, async {
+        let mut stream = platform::connect(&instance(path)).await?;
+        stream.write_u8(UPGRADE).await?;
+        Ok::<_, io::Error>(stream)
+    })
+    .await
+    .map_err(|_| "upgrade connection timed out")?
+    .map_err(|e| format!("cannot connect to running instance: {e}"))
+}
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn instance(path: &Path) -> String {
@@ -27,13 +41,21 @@ fn instance(path: &Path) -> String {
 
 pub struct Request {
     pub stop: bool,
-    stream: platform::Connection,
+    #[cfg(target_os = "linux")]
+    pub upgrade: bool,
+    pub(crate) stream: platform::Connection,
 }
 
 impl Request {
     pub async fn read(mut stream: platform::Connection) -> Option<Self> {
         let command = timeout(IO_TIMEOUT, stream.read_u8()).await.ok()?.ok()?;
-        matches!(command, RELOAD | STOP).then_some(Self {
+        #[cfg(target_os = "linux")]
+        let valid = matches!(command, RELOAD | STOP | UPGRADE);
+        #[cfg(not(target_os = "linux"))]
+        let valid = matches!(command, RELOAD | STOP);
+        valid.then_some(Self {
+            #[cfg(target_os = "linux")]
+            upgrade: command == UPGRADE,
             stop: command == STOP,
             stream,
         })
@@ -185,6 +207,14 @@ mod platform {
             })
         }
 
+        #[cfg(target_os = "linux")]
+        pub fn inherited(listener: UnixListener) -> Self {
+            Self { listener }
+        }
+        #[cfg(target_os = "linux")]
+        pub fn listener(&self) -> &UnixListener {
+            &self.listener
+        }
         pub async fn accept(&self) -> io::Result<Connection> {
             loop {
                 let (stream, _) = self.listener.accept().await?;

@@ -54,6 +54,19 @@ impl ResolvesServerCert for Resolver {
 }
 
 impl Automatic {
+    #[cfg(target_os = "linux")]
+    pub fn ready(&self) -> bool {
+        self.resolver
+            .active
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|key| {
+                x509_parser::parse_x509_certificate(&key.cert[0])
+                    .is_ok_and(|(_, cert)| cert.validity().is_valid())
+            })
+    }
+
     pub fn prepare(
         settings: Settings,
         dir: &Path,

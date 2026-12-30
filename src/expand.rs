@@ -47,6 +47,14 @@ pub struct Expanded {
 }
 
 impl Expanded {
+    #[cfg(target_os = "linux")]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        ring::digest::digest(&ring::digest::SHA256, self.text.as_bytes())
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+
     pub fn load(&self, path: &Path, previous: Option<&Config>) -> Result<Config, String> {
         Config::load(&self.text, path, previous).map_err(|error| {
             if let Some((n, message)) = error.strip_prefix("line ").and_then(|s| s.split_once(": "))

@@ -24,6 +24,8 @@ mod resilience;
 mod sites;
 mod static_files;
 mod tls;
+#[cfg(target_os = "linux")]
+mod upgrade;
 
 struct Proxy {
     child: Child,

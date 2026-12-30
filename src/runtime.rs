@@ -11,6 +11,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
+#[cfg(target_os = "linux")]
+mod upgrade;
 mod workers;
 use crate::config::Config;
 use crate::control::{self, Request};
@@ -41,7 +43,9 @@ fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
 async fn bind_all(
     config: &Config,
     current: &[BoundListener],
+    inherited: Option<Vec<TcpListener>>,
 ) -> Result<Vec<BoundListener>, String> {
+    let mut inherited = inherited.map(Vec::into_iter);
     let settings = &config.listeners;
     let tls = settings
         .tls
@@ -65,6 +69,12 @@ async fn bind_all(
         });
         let socket = match existing {
             Some(old) => Arc::clone(&old.socket),
+            None if inherited.is_some() => Arc::new(
+                inherited
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .ok_or("missing inherited listener")?,
+            ),
             None => Arc::new(
                 bind_tcp(configured).map_err(|e| format!("cannot listen on {configured}: {e}"))?,
             ),
@@ -100,21 +110,52 @@ pub async fn serve(
     path: PathBuf,
     input: crate::expand::Expanded,
     config: Config,
+    upgrading: bool,
 ) -> Result<(), String> {
-    let admin_listener = bind_admin(&config)?;
+    #[cfg(target_os = "linux")]
+    let mut fingerprint = input.fingerprint();
+    #[cfg(target_os = "linux")]
+    let (server, admin_listener, inherited, handoff) = if upgrading {
+        if config.http3 || !config.streams.is_empty() {
+            return Err("upgrade supports HTTP and HTTPS listeners only".into());
+        }
+        if config.listeners.automatic.values().any(|a| !a.ready()) {
+            return Err(
+                "upgrade needs a valid cached certificate for every automatic domain".into(),
+            );
+        }
+        let stream = control::connect_upgrade(&path).await?;
+        let (control, admin, sockets, channel) =
+            upgrade::receive(stream, fingerprint, &config).await?;
+        (
+            control::Server::inherited(control),
+            admin.map(Arc::new),
+            Some(sockets),
+            Some(channel),
+        )
+    } else {
+        (control::bind(&path)?, bind_admin(&config)?, None, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (server, admin_listener, inherited) = {
+        if upgrading {
+            return Err("binary upgrade requires Linux".into());
+        }
+        (control::bind(&path)?, bind_admin(&config)?, None)
+    };
     let admin_addr = admin_listener
         .as_ref()
         .map(|l| l.local_addr())
         .transpose()
         .map_err(|e| e.to_string())?;
     let mut changes = Changes {
-        server: control::bind(&path)?,
+        server,
         path,
         observed: input,
         pending: None,
         read_error: None,
     };
-    let mut listeners = bind_all(&config, &[]).await?;
+    let mut listeners = bind_all(&config, &[], inherited).await?;
     let mut streams = crate::stream::Server::default();
     let prepared = streams.prepare(&config.streams)?;
     config.open_logs()?;
@@ -149,6 +190,22 @@ pub async fn serve(
         .iter()
         .map(|l| format!("plainroute listening on {}\n", l.addr))
         .collect::<String>();
+    #[cfg(target_os = "linux")]
+    if let Some(channel) = handoff {
+        timeout(Duration::from_secs(8), async {
+            while active
+                .load()
+                .pools
+                .values()
+                .any(|p| p.healthy_servers() == 0)
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| "replacement upstream readiness timed out")?;
+        upgrade::ready(channel).await?;
+    }
     renewals.update(&active.load().listeners.automatic);
     let admin_task = admin_listener
         .as_ref()
@@ -182,6 +239,21 @@ pub async fn serve(
         };
         match change {
             Change::Stop(request) => break Some(request),
+            #[cfg(target_os = "linux")]
+            Change::Upgrade(request) => {
+                if current.http3 || !current.streams.is_empty() {
+                    continue;
+                }
+                let result = tokio::select! {
+                    result=upgrade::offer(request.stream,fingerprint,changes.server.listener(),admin_listener.as_deref(),&listeners)=>result,
+                    result=&mut signal=>{result.map_err(|e|format!("shutdown signal: {e}"))?;break None;},
+                    _=accept_clients(&listeners,&current,&mut workers,&shutdown_rx,&mut clients)=>unreachable!(),
+                };
+                match result {
+                    Ok(()) => break None,
+                    Err(e) => eprintln!("upgrade failed, continuing to serve: {e}"),
+                }
+            }
             Change::Reload {
                 config,
                 replacement,
@@ -215,6 +287,10 @@ pub async fn serve(
                 listeners = replacement;
                 renewals.update(&config.listeners.automatic);
                 checks.update(&config.pools);
+                #[cfg(target_os = "linux")]
+                {
+                    fingerprint = changes.observed.fingerprint();
+                }
                 active.store(config);
                 for listener in &listeners {
                     eprintln!("configuration reloaded: listening on {}", listener.addr);
@@ -329,6 +405,8 @@ async fn termination_signal() -> std::io::Result<()> {
 }
 
 enum Change {
+    #[cfg(target_os = "linux")]
+    Upgrade(Request),
     Stop(Request),
     Reload {
         config: Arc<Config>,
@@ -361,6 +439,8 @@ impl Changes {
                         }
                     };
                     let Some(req) = Request::read(connection).await else { continue };
+                    #[cfg(target_os="linux")]
+                    if req.upgrade {return Change::Upgrade(req)}
                     if req.stop {
                         return Change::Stop(req);
                     }
@@ -440,7 +520,7 @@ async fn prepare(
         .await
         .map_err(|_| "configuration validation timed out")?
         .map_err(|e| format!("validation failed: {e}"))??;
-    let replacement = bind_all(&config, listeners).await?;
+    let replacement = bind_all(&config, listeners, None).await?;
     Ok((Arc::new(config), replacement))
 }
 
