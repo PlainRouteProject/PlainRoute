@@ -1,0 +1,67 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - 'book.toml'
+      - 'docs/**'
+      - 'theme/**'
+      - 'README.md'
+      - 'deploy/README.md'
+      - 'scripts/check-book.py'
+      - '.github/workflows/pages.yml'
+  pull_request:
+    paths: *inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mdBook
+        env:
+          VERSION: v0.5.4
+          SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o mdbook.tar.gz \
+            "https://github.com/rust-lang/mdBook/releases/download/$VERSION/mdbook-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$SHA256  mdbook.tar.gz" | sha256sum --check
+          tar -xzf mdbook.tar.gz mdbook
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Build and verify the book
+        run: |
+          mdbook build
+          python3 scripts/check-book.py
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: target/book
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
