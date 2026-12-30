@@ -1,0 +1,19 @@
+{
+  "state": "passed",
+  "seconds": 90.001,
+  "duration": 90,
+  "utc": "2026-12-30T10:00:13Z",
+  "requests": 889,
+  "reloads": 4,
+  "rejected": 4,
+  "errors": 0,
+  "rss_peak_kib": 14720,
+  "rss_kib": 14720,
+  "fds": 23,
+  "exit_code": 0,
+  "log_records": 919,
+  "samples": 8,
+  "fds_peak": 25,
+  "baseline_rss_kib": 14720,
+  "baseline_fds": 25
+}

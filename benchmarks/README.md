@@ -1,5 +1,7 @@
 # Local reverse proxy comparison
 
+See the [v0.4.0 measurements](v040.md) for individual 30-second trials, five-second windows, a longer confirmation run and the short soak.
+
 See [v0.3.0 validation](validation.md) for the version comparison, 256-client trials, stress test, soak and rollback. The historical comparison below uses an earlier build.
 
 The median Plainroute throughput in these trials was 59,895 responses per second. NGINX reached 65,869. The ranges overlap and both were below 100,000. These numbers describe this workload on one shared host. They are unsuitable for production sizing.

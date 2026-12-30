@@ -1,0 +1,12 @@
+{
+  "state": "interrupted",
+  "seconds": 0.25,
+  "duration": 60,
+  "utc": "2026-12-30T10:01:08Z",
+  "requests": 0,
+  "reloads": 0,
+  "rejected": 0,
+  "errors": 0,
+  "rss_peak_kib": 0,
+  "failure": "SIGTERM"
+}

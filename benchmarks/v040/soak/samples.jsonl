@@ -1,0 +1,8 @@
+{"state": "running", "seconds": 0.0, "duration": 90, "utc": "2026-12-30T09:58:43Z", "requests": 0, "reloads": 0, "rejected": 0, "errors": 0, "rss_peak_kib": 13568, "rss_kib": 13568, "fds": 21}
+{"state": "running", "seconds": 0.01, "duration": 90, "utc": "2026-12-30T09:58:43Z", "requests": 1, "reloads": 0, "rejected": 0, "errors": 0, "rss_peak_kib": 14336, "rss_kib": 14336, "fds": 23}
+{"state": "running", "seconds": 22.136, "duration": 90, "utc": "2026-12-30T09:59:05Z", "requests": 219, "reloads": 1, "rejected": 1, "errors": 0, "rss_peak_kib": 14720, "rss_kib": 14720, "fds": 24}
+{"state": "running", "seconds": 44.092, "duration": 90, "utc": "2026-12-30T09:59:27Z", "requests": 436, "reloads": 2, "rejected": 2, "errors": 0, "rss_peak_kib": 14720, "rss_kib": 14720, "fds": 24}
+{"state": "running", "seconds": 66.102, "duration": 90, "utc": "2026-12-30T09:59:49Z", "requests": 653, "reloads": 3, "rejected": 3, "errors": 0, "rss_peak_kib": 14720, "rss_kib": 14720, "fds": 25}
+{"state": "running", "seconds": 88.1, "duration": 90, "utc": "2026-12-30T10:00:11Z", "requests": 870, "reloads": 4, "rejected": 4, "errors": 0, "rss_peak_kib": 14720, "rss_kib": 14720, "fds": 24}
+{"state": "running", "seconds": 90.001, "duration": 90, "utc": "2026-12-30T10:00:13Z", "requests": 889, "reloads": 4, "rejected": 4, "errors": 0, "rss_peak_kib": 14720, "rss_kib": 14720, "fds": 23}
+{"state": "passed", "seconds": 90.001, "duration": 90, "utc": "2026-12-30T10:00:13Z", "requests": 889, "reloads": 4, "rejected": 4, "errors": 0, "rss_peak_kib": 14720, "rss_kib": 14720, "fds": 23, "exit_code": 0, "log_records": 919}

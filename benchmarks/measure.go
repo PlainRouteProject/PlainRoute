@@ -130,6 +130,7 @@ type record struct {
 	Elapsed, RPS, P50ms, P95ms, P99ms, MaxMs, MeanMs, ProxyCPU, DriverAndOriginCPU, ProxyRSSMiB float64
 	BackRequests, BackConnects                                                                  int64
 	FirstError                                                                                  string
+	FiveSecondOK                                                                                []int
 }
 
 func bench(kind string, n, warm, duration int, label string) record {
@@ -148,6 +149,8 @@ func bench(kind string, n, warm, duration int, label string) record {
 			}
 		}
 	}()
+	// Keep per-client counts to avoid a shared counter on the timed path.
+	windows := make([][18]int, n)
 	var wg sync.WaitGroup
 	// Stagger initial connects outside the timed interval.
 	sem := make(chan bool, 32)
@@ -187,6 +190,9 @@ func bench(kind string, n, warm, duration int, label string) record {
 					errors[i] = err
 					break
 				}
+				if last.Before(end) {
+					windows[i][int(last.Sub(start)/(5*time.Second))]++
+				}
 				local = append(local, int32(last.Sub(t).Microseconds()))
 			}
 			lat[i] = local
@@ -206,7 +212,11 @@ func bench(kind string, n, warm, duration int, label string) record {
 	wg.Wait()
 	elapsedEnd := end
 	rec := record{Kind: kind, Concurrency: n, Seconds: duration, Label: label, BackRequests: served.Load() - before, BackConnects: opened.Load() - openedBefore}
+	rec.FiveSecondOK = make([]int, duration/5)
 	for i, ls := range lat {
+		for j := range rec.FiveSecondOK {
+			rec.FiveSecondOK[j] += windows[i][j]
+		}
 		if done[i].After(elapsedEnd) {
 			elapsedEnd = done[i]
 		}
