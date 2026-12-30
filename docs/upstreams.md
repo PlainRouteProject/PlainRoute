@@ -67,6 +67,33 @@ route example.test / -> api
 
 Use positive durations in `ms` or `s`, up to `86400s`. The minimum refresh interval is `100ms`. The circuit threshold accepts 1 through 65535 consecutive failures. Run `cargo test --test http_proxy resilience::` for loopback tests.
 
+## Discover services
+
+Use one `discover` directive in place of fixed `server` entries and `dns_refresh` to balance across the current set of addresses for a service.
+
+```text
+listen 127.0.0.1:8080
+pool api {
+    discover dns http://api.example.test:3000 every 10s
+    health /ready every 5s timeout 1s
+    balance least_connections
+    retry 1
+}
+route * / -> api
+```
+
+For Docker, put the proxy and replicas on the same user-defined network with a shared service alias, then replace the discovery line with the following.
+
+```text
+discover docker http://api:3000 every 5s
+```
+
+Plainroute queries the system resolver, which uses Docker’s embedded DNS on these networks. It needs no Docker engine socket or API token. For services that publish a virtual IP, the resolver returns that VIP. Use a DNS name that lists individual replicas for per-replica health checks.
+
+Both modes start the lookup in the background. Until a member is available, requests receive 503. Each successful answer replaces the membership with up to 256 unique addresses, including IPv6 where available. New members wait for any configured health check. Removed addresses receive no new selections. Existing requests keep their original selection and retries. The request authority and TLS name use the service hostname. The usual `h2`, `ca` and `sni` options follow the optional refresh interval.
+
+The default interval is five seconds. Use `every` with a duration between 100ms and 86400s. Empty, failed or oversized answers leave the last good set in place for DNS. Docker mode clears the set after three consecutive failed answers to handle removed services. A later successful lookup restores membership. Use active checks to reject unresponsive members between lookups.
+
 ## HTTP/2, gRPC and WebSocket
 
 ```text

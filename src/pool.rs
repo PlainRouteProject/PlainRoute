@@ -93,7 +93,7 @@ impl PartialEq for Upstream {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheck {
     pub path: String,
     pub every: Duration,
@@ -181,6 +181,7 @@ impl Drop for Selection {
 
 #[derive(Debug)]
 pub struct Pool {
+    discovery: Option<Box<Discovery>>,
     servers: Vec<Arc<Upstream>>,
     health: Option<HealthCheck>,
     ready: RwLock<Ready>,
@@ -229,6 +230,7 @@ impl Pool {
             Vec::new()
         };
         Self {
+            discovery: None,
             servers: servers.into_iter().map(Arc::new).collect(),
             health,
             ready: RwLock::new(Ready {
@@ -254,9 +256,48 @@ impl Pool {
         self
     }
 
+    pub fn discovered(
+        template: Upstream,
+        every: Duration,
+        docker: bool,
+        health: Option<HealthCheck>,
+        balance: Balance,
+        policy: Policy,
+    ) -> Self {
+        let mut pool = Self::with_balance(Vec::new(), health, balance).with_policy(policy);
+        pool.discovery = Some(Box::new(Discovery {
+            template,
+            every,
+            docker,
+            members: RwLock::new(Arc::new(Self::new(Vec::new(), None))),
+        }));
+        pool
+    }
+
     // Called while constructing a candidate, before routes refer to it.
     pub fn reuse(mut self, previous: Option<&Arc<Self>>) -> Arc<Self> {
         if let Some(old) = previous {
+            if let Some(d) = &self.discovery {
+                if let Some(prev) = old
+                    .discovery
+                    .as_ref()
+                    .filter(|prev| prev.template == d.template && prev.docker == d.docker)
+                {
+                    if prev.every == d.every
+                        && old.policy == self.policy
+                        && old.health == self.health
+                        && old.balance == self.balance
+                    {
+                        return old.clone();
+                    }
+                    // Changing only scheduling settings must not drop every
+                    // healthy backend while waiting for the first lookup.
+                    let old_members = prev.snapshot();
+                    let addresses = old_members.servers.iter().map(|s| s.addr).collect();
+                    d.publish(&self, &old_members, addresses);
+                }
+                return Arc::new(self);
+            }
             let ready = old.ready.read().unwrap_or_else(|e| e.into_inner());
             if self.policy == old.policy
                 && ready.resolved.is_empty()
@@ -299,6 +340,9 @@ impl Pool {
     }
 
     pub fn total_servers(&self) -> usize {
+        if let Some(d) = &self.discovery {
+            return d.snapshot().total_servers();
+        }
         self.servers.len()
     }
 
@@ -316,6 +360,9 @@ impl Pool {
     }
 
     pub fn healthy_servers(&self) -> usize {
+        if let Some(d) = &self.discovery {
+            return d.snapshot().healthy_servers();
+        }
         let ready = self.ready.read().unwrap_or_else(|e| e.into_inner());
         ready
             .indices
@@ -325,6 +372,9 @@ impl Pool {
     }
 
     pub fn select(self: &Arc<Self>) -> Option<Selection> {
+        if let Some(d) = &self.discovery {
+            return d.snapshot().select();
+        }
         let (mut lease, index) = self.pick(&[])?;
         if self.policy.retries > 0 && self.servers.len() > 1 {
             lease.attempts = Some(Box::new(Attempts {
@@ -503,6 +553,139 @@ impl Pool {
     }
 }
 
+// A discovered pool owns a stable definition. Selection captures a complete
+// member generation, so even retries never mix indices from two answers.
+#[derive(Debug)]
+struct Discovery {
+    template: Upstream,
+    every: Duration,
+    docker: bool,
+    members: RwLock<Arc<Pool>>,
+}
+
+impl Discovery {
+    fn snapshot(&self) -> Arc<Pool> {
+        self.members
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn reconcile(&self, pool: &Pool, addresses: Vec<SocketAddr>) -> Option<Arc<Pool>> {
+        let old = self.snapshot();
+        if old
+            .servers
+            .iter()
+            .map(|s| s.addr)
+            .eq(addresses.iter().copied())
+        {
+            return None;
+        }
+        Some(self.publish(pool, &old, addresses))
+    }
+
+    fn publish(&self, pool: &Pool, old: &Arc<Pool>, addresses: Vec<SocketAddr>) -> Arc<Pool> {
+        let servers = addresses
+            .into_iter()
+            .map(|addr| {
+                let mut s = self.template.clone();
+                s.addr = addr;
+                s.active = Arc::default();
+                s
+            })
+            .collect();
+        let new = Pool::with_balance(servers, pool.health.clone(), pool.balance)
+            .with_policy(pool.policy)
+            .reuse(Some(old));
+        *self.members.write().unwrap_or_else(|e| e.into_inner()) = new.clone();
+        new
+    }
+
+    fn update(
+        &self,
+        pool: &Pool,
+        mut addresses: Vec<SocketAddr>,
+        failures: &mut u8,
+        name: &str,
+    ) -> Option<Arc<Pool>> {
+        addresses.sort_unstable();
+        addresses.dedup();
+        if addresses.is_empty() || addresses.len() > 256 {
+            if *failures == 0 {
+                eprintln!(
+                    "discovery pool={name} server={} state=lookup_failed",
+                    self.template.host
+                );
+            }
+            *failures = failures.saturating_add(1);
+            // After a service is scaled down the Docker resolver may return
+            // NXDOMAIN, and the previous IP could be reassigned to a new service.
+            if !self.docker || *failures < 3 {
+                return None;
+            }
+            return self.reconcile(pool, Vec::new());
+        }
+        *failures = 0;
+        self.reconcile(pool, addresses)
+    }
+}
+
+async fn watch_members(pool: Arc<Pool>, name: String, connector: Arc<Connector>) {
+    let Some(discovery) = &pool.discovery else {
+        return;
+    };
+    let Ok(authority) = discovery.template.host.parse::<http::uri::Authority>() else {
+        return;
+    };
+    let host = authority.host();
+    let mut probes = probe_members(discovery.snapshot(), &name, &connector);
+    let mut failures = 0;
+    loop {
+        // Use the system resolver, including Docker's embedded DNS on
+        // user-defined networks. Keep at most one lookup outstanding.
+        let addresses = tokio::net::lookup_host((host, discovery.template.addr.port()))
+            .await
+            .map(|result| {
+                result
+                    .filter(|a| !a.ip().is_unspecified() && !a.ip().is_multicast())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(snapshot) = discovery.update(&pool, addresses, &mut failures, &name) {
+            eprintln!(
+                "discovery pool={name} server={} members={}",
+                discovery.template.host,
+                snapshot.total_servers()
+            );
+            probes.shutdown().await;
+            probes = probe_members(snapshot, &name, &connector);
+        }
+        sleep(discovery.every).await;
+    }
+}
+
+fn probe_members(snapshot: Arc<Pool>, name: &str, connector: &Arc<Connector>) -> JoinSet<()> {
+    let mut probes = JoinSet::new();
+    if snapshot.health.is_some() {
+        for index in 0..snapshot.servers.len() {
+            let connector = connector.clone();
+            let name = name.to_owned();
+            let snapshot = snapshot.clone();
+            probes.spawn(async move {
+                probe_loop(
+                    &snapshot,
+                    index,
+                    &name,
+                    &snapshot.servers[index],
+                    &connector,
+                )
+                .await;
+            });
+        }
+    }
+    probes
+}
+
 impl HealthCheck {
     async fn probe(&self, connector: &Connector, server: &Upstream) -> Result<bool> {
         let mut peer = server.peer();
@@ -563,12 +746,21 @@ impl HealthChecks {
         self.tasks
             .retain(|name, (pool, _)| pools.get(name).is_some_and(|new| Arc::ptr_eq(pool, new)));
         for (name, pool) in pools {
-            if (pool.health.is_none() && pool.policy.dns_refresh.is_none())
+            if (pool.health.is_none()
+                && pool.policy.dns_refresh.is_none()
+                && pool.discovery.is_none())
                 || self.tasks.contains_key(name)
             {
                 continue;
             }
             let mut checks = JoinSet::new();
+            if pool.discovery.is_some() {
+                checks.spawn(watch_members(
+                    pool.clone(),
+                    name.clone(),
+                    self.connector.clone(),
+                ));
+            }
             for index in 0..pool.servers.len() {
                 let dns = pool.dns_target(index);
                 if pool.health.is_none() && dns.is_none() {
@@ -671,6 +863,89 @@ mod tests {
             }),
             balance,
         )
+    }
+
+    #[test]
+    fn discovery_reconciles_members_without_resetting_survivors() {
+        let template = Upstream::new(
+            "0.0.0.0:443".parse().unwrap(),
+            "api.test".into(),
+            Some("api.test".into()),
+            None,
+            true,
+            1,
+        )
+        .unwrap();
+        let p = Arc::new(Pool::discovered(
+            template,
+            Duration::from_secs(5),
+            true,
+            pool(Balance::RoundRobin, [1, 1]).health,
+            Balance::Least,
+            Policy::default(),
+        ));
+        let d = p.discovery.as_ref().unwrap();
+        let a = "127.0.0.1:443".parse().unwrap();
+        let b = "127.0.0.2:443".parse().unwrap();
+        let c = "127.0.0.3:443".parse().unwrap();
+        let mut failures = 0;
+        let old = d.update(&p, vec![a, b, b], &mut failures, "api").unwrap();
+        assert_eq!(p.total_servers(), 2);
+        assert!(p.select().is_none());
+        old.set_ready(0, true);
+        old.set_ready(1, true);
+        let first = p.select().unwrap();
+        let second = p.select().unwrap();
+        assert_eq!(first.addr, a);
+        assert_eq!(second.addr, b);
+        assert!(!Arc::ptr_eq(&first.active, &second.active));
+        assert!(d.update(&p, vec![b, a], &mut failures, "api").is_none());
+        let next = d.update(&p, vec![b, c], &mut failures, "api").unwrap();
+        assert_eq!(p.healthy_servers(), 1);
+        assert_eq!(p.select().unwrap().addr, b);
+        next.set_ready(1, true);
+        let third = p.select().unwrap();
+        assert_eq!(third.addr, c);
+        assert_eq!(third.host, "api.test");
+        assert_eq!(third.peer().sni, "api.test");
+        assert_eq!(first.addr, a);
+        let reloaded = Pool::discovered(
+            d.template.clone(),
+            Duration::from_secs(8),
+            true,
+            p.health.clone(),
+            Balance::RoundRobin,
+            p.policy,
+        )
+        .reuse(Some(&p));
+        assert_eq!(reloaded.healthy_servers(), 2);
+        let mut bad = 0;
+        let dns = Pool::discovered(
+            d.template.clone(),
+            Duration::from_secs(8),
+            false,
+            None,
+            Balance::RoundRobin,
+            p.policy,
+        )
+        .reuse(Some(&p));
+        assert_eq!(dns.total_servers(), 0);
+        let dns_d = dns.discovery.as_ref().unwrap();
+        dns_d.update(&dns, vec![c], &mut bad, "api").unwrap();
+        for _ in 0..5 {
+            assert!(dns_d.update(&dns, vec![], &mut bad, "api").is_none());
+        }
+        assert_eq!(dns.select().unwrap().addr, c);
+        for _ in 0..2 {
+            assert!(d.update(&p, vec![], &mut failures, "api").is_none());
+        }
+        assert_eq!(p.total_servers(), 2);
+        d.update(&p, vec![], &mut failures, "api").unwrap();
+        assert!(p.select().is_none());
+        assert_eq!(p.total_servers(), 0);
+        d.update(&p, vec![a], &mut failures, "api").unwrap();
+        assert_eq!(failures, 0);
+        assert_eq!(p.total_servers(), 1);
     }
 
     #[test]

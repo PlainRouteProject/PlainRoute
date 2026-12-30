@@ -19,6 +19,7 @@ pub(super) fn parse_pool<'a>(
     dir: &Path,
 ) -> Result<Pool, String> {
     let mut servers: Vec<Upstream> = Vec::new();
+    let mut discovery = None;
     let mut health = None;
     let mut balance = None;
     let mut retries = None;
@@ -26,8 +27,19 @@ pub(super) fn parse_pool<'a>(
     for (number, line) in lines {
         let parts: Vec<_> = line.split_whitespace().collect();
         match parts.as_slice() {
+            ["discover", kind @ ("dns" | "docker"), url, options @ ..] if discovery.is_none() => {
+                let (every, options) = match options {
+                    ["every", value, rest @ ..] => {
+                        (resilience_duration(number, "dns_refresh", value)?, rest)
+                    }
+                    _ => (Duration::from_secs(5), options),
+                };
+                let template = parse_peer(url, options, dir, Member::Discovered)
+                    .map_err(|err| format!("line {number}: {err}"))?;
+                discovery = Some((template, every, *kind == "docker"));
+            }
             ["server", url, options @ ..] => {
-                let server = parse_peer(url, options, dir, true)
+                let server = parse_peer(url, options, dir, Member::Static)
                     .map_err(|err| format!("line {number}: {err}"))?;
                 if servers
                     .iter()
@@ -91,22 +103,28 @@ pub(super) fn parse_pool<'a>(
                 );
             }
             ["}"] => {
+                policy.retries = retries.unwrap_or(0);
+                let balance = balance.unwrap_or(Balance::RoundRobin);
+                if let Some((template, every, docker)) = discovery {
+                    if !servers.is_empty() || policy.dns_refresh.is_some() {
+                        return Err(format!(
+                            "line {start}: discover replaces server and dns_refresh in pool '{name}'"
+                        ));
+                    }
+                    return Ok(Pool::discovered(
+                        template, every, docker, health, balance, policy,
+                    ));
+                }
                 if servers.is_empty() {
                     return Err(format!(
                         "line {start}: pool '{name}' needs at least one server"
                     ));
                 }
-                policy.retries = retries.unwrap_or(0);
-                return Ok(Pool::with_balance(
-                    servers,
-                    health,
-                    balance.unwrap_or(Balance::RoundRobin),
-                )
-                .with_policy(policy));
+                return Ok(Pool::with_balance(servers, health, balance).with_policy(policy));
             }
             _ => {
                 return Err(format!(
-                    "line {number}: expected server, health, balance, retry, circuit_breaker, dns_refresh, or }} in pool '{name}'"
+                    "line {number}: expected server, discover, health, balance, retry, circuit_breaker, dns_refresh, or }} in pool '{name}'"
                 ));
             }
         }
@@ -152,14 +170,21 @@ pub(super) fn parse_upstream(
     options: &[&str],
     dir: &Path,
 ) -> Result<Upstream, String> {
-    parse_peer(value, options, dir, false)
+    parse_peer(value, options, dir, Member::Direct)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Direct,
+    Static,
+    Discovered,
 }
 
 fn parse_peer(
     value: &str,
     options: &[&str],
     dir: &Path,
-    in_pool: bool,
+    member: Member,
 ) -> Result<Upstream, String> {
     let url = Url::parse(value).map_err(|error| format!("invalid upstream URL: {error}"))?;
     let tls = match url.scheme() {
@@ -195,7 +220,7 @@ fn parse_peer(
     let mut args = options.iter().copied();
     while let Some(key) = args.next() {
         match key {
-            "weight" if in_pool && weight.is_none() => {
+            "weight" if member == Member::Static && weight.is_none() => {
                 weight = Some(
                     args.next()
                         .and_then(|v| v.parse::<u16>().ok())
@@ -226,12 +251,22 @@ fn parse_peer(
     } else {
         None
     };
-    let address = url
-        .socket_addrs(|| None)
-        .map_err(|error| format!("cannot resolve upstream {host}: {error}"))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("cannot resolve upstream {host}"))?;
+    let address = if member == Member::Discovered {
+        // Only the port is used until the first successful background lookup.
+        // Discovery may start before container names are registered.
+        if !matches!(url.host(), Some(url::Host::Domain(_)))
+            || host.parse::<http::uri::Authority>().is_err()
+        {
+            return Err("discover requires a DNS name".into());
+        }
+        std::net::SocketAddr::from(([0, 0, 0, 0], port))
+    } else {
+        url.socket_addrs(|| None)
+            .map_err(|error| format!("cannot resolve upstream {host}: {error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("cannot resolve upstream {host}"))?
+    };
     let host_header = match url.port() {
         Some(_) => format!("{host}:{port}"),
         None => host.to_owned(),
